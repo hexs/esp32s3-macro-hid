@@ -913,7 +913,7 @@ static void process_keyboard_input(uint8_t modifiers, const uint8_t *keys) {
     uint8_t prev_kb_phys[30];
     portENTER_CRITICAL(&s_state_mux);
     memcpy(prev_kb_phys, s_phys_bitmap, 30);
-    // อัปเดตเฉพาะ Bytes 0..29 ของคีย์บอร์ด เพื่อไม่ให้เขียนทับสถานะปุ่มเมาส์ใน Byte 30!
+    // อัปเดตเฉพาะ Bytes 0..29 ของคีย์บอร์ด เพื่อไม่ให้เขียนทับสถานะปุ่มเมาส์ใน Byte 30
     memcpy(s_phys_bitmap, new_kb_phys, 30);
     portEXIT_CRITICAL(&s_state_mux);
 
@@ -1458,29 +1458,21 @@ void start_web_server(void) {
 static void process_mouse_report(const uint8_t *const data, const size_t length) {
     if (length < 3) return;
 
-    // รองรับทั้งเมาส์มาตรฐานและเมาส์เกมมิ่งที่มี Report ID นำหน้า (เช่น 5, 7 หรือ 8 ไบต์)
-    const uint8_t *m = data;
-    size_t mlen = length;
-    if ((length == 5 || length == 7 || length == 8) && data[0] >= 0x01 && data[0] <= 0x05 && (data[0] > 0x01 || (data[1] & 0xE0) == 0)) {
-        m = &data[1];
-        mlen = length - 1;
-    }
-
-    uint8_t buttons = (uint8_t)(m[0] & 0x1F);
+    uint8_t buttons = (uint8_t)(data[0] & 0x1F);
     int16_t dx = 0, dy = 0;
     int8_t wheel = 0;
 
-    if (mlen == 3) {
-        dx = (int8_t)m[1];
-        dy = (int8_t)m[2];
-    } else if (mlen == 4 || mlen == 5) {
-        dx = (int8_t)m[1];
-        dy = (int8_t)m[2];
-        wheel = (int8_t)m[3];
-    } else if (mlen >= 6) {
-        dx = (int16_t)((uint16_t)m[1] | ((uint16_t)m[2] << 8));
-        dy = (int16_t)((uint16_t)m[3] | ((uint16_t)m[4] << 8));
-        wheel = (int8_t)m[5];
+    if (length == 3) {
+        dx = (int8_t)data[1];
+        dy = (int8_t)data[2];
+    } else if (length == 4 || length == 5) {
+        dx = (int8_t)data[1];
+        dy = (int8_t)data[2];
+        wheel = (int8_t)data[3];
+    } else if (length >= 6) {
+        dx = (int16_t)((uint16_t)data[1] | ((uint16_t)data[2] << 8));
+        dy = (int16_t)((uint16_t)data[3] | ((uint16_t)data[4] << 8));
+        wheel = (int8_t)data[5];
     }
 
     uint8_t prev_buttons = 0;
