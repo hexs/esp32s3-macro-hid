@@ -940,42 +940,75 @@ const char* html_page = R"rawhtml(<!DOCTYPE html>
 }
 *{box-sizing:border-box;}
 body{
-  font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
+  font-family:"Segoe UI",system-ui,-apple-system,sans-serif;
   background:var(--bg);
   color:var(--text);
   margin:0;
-  padding:20px 16px 48px;
+  padding:20px 16px 56px;
 }
 .app{max-width:1180px;margin:0 auto;}
 .topbar{
   display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
   background:var(--panel);border:1px solid var(--border);border-radius:12px;
-  padding:16px 20px;margin-bottom:16px;box-shadow:0 8px 24px rgba(0,0,0,0.35);
+  padding:16px 20px;margin-bottom:12px;box-shadow:0 8px 24px rgba(0,0,0,0.35);
 }
-.title-wrap h2{margin:0;font-size:1.25rem;color:var(--accent);display:flex;align-items:center;gap:8px;}
-.title-wrap p{margin:4px 0 0;font-size:0.86rem;color:var(--muted);}
+.title-wrap h2{margin:0;font-size:1.22rem;color:var(--accent);display:flex;align-items:center;gap:8px;}
+.title-wrap p{margin:4px 0 0;font-size:0.84rem;color:var(--muted);}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
-.badge{
-  font-size:0.82rem;padding:6px 11px;border-radius:999px;
-  background:var(--panel-2);border:1px solid var(--border);color:var(--text);
+
+.status-strip{
+  display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
+  background:var(--panel);border:1px solid var(--border);border-radius:10px;
+  padding:10px 16px;margin-bottom:14px;font-size:0.82rem;
 }
-.badge.dirty{border-color:var(--warn);color:var(--warn);background:rgba(255,215,64,0.1);}
-button,select{
-  font-family:inherit;font-size:0.86rem;font-weight:600;
-  padding:8px 14px;border-radius:8px;border:1px solid var(--border);
-  background:var(--panel-2);color:var(--text);cursor:pointer;transition:0.15s;
+.strip-left,.strip-right{display:flex;flex-wrap:wrap;align-items:center;gap:10px;}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  background:var(--panel-2);border:1px solid var(--border);color:var(--text);font-weight:600;
 }
+.pill .dot{width:8px;height:8px;border-radius:50%;background:#6e7681;}
+.pill.online .dot{background:var(--ok);box-shadow:0 0 6px var(--ok);}
+.pill.dirty{border-color:var(--warn);color:var(--warn);background:rgba(255,215,64,0.1);}
+
+.meter-wrap{display:flex;align-items:center;gap:8px;}
+.meter-bar{width:130px;height:8px;background:#0d1016;border:1px solid var(--border);border-radius:999px;overflow:hidden;}
+.meter-fill{height:100%;width:0%;background:linear-gradient(90deg,#00e5ff,#00e676);transition:width 0.2s;}
+.meter-fill.warn{background:linear-gradient(90deg,#ffd740,#ff9100);}
+.meter-fill.crit{background:#ff5252;}
+
+button,select,input[type="text"]{
+  font-family:inherit;font-size:0.84rem;font-weight:600;
+  padding:8px 13px;border-radius:8px;border:1px solid var(--border);
+  background:var(--panel-2);color:var(--text);transition:0.15s;
+}
+input[type="text"]{font-weight:400;background:#12151c;}
+input[type="text"]:focus,select:focus{outline:none;border-color:var(--accent);}
+button,select{cursor:pointer;}
 button:hover{border-color:var(--accent);color:#fff;}
+button:disabled{opacity:0.45;cursor:not-allowed;border-color:var(--border);color:var(--muted);}
 .btn-primary{background:var(--accent);color:#0b0e14;border-color:var(--accent);font-weight:700;}
 .btn-primary:hover{background:#33ebff;color:#0b0e14;}
 .btn-danger{background:rgba(255,82,82,0.15);color:#ff8a80;border-color:rgba(255,82,82,0.4);}
 .btn-danger:hover{background:#ff5252;color:#fff;border-color:#ff5252;}
+.btn-tester.active{background:rgba(0,230,118,0.18);border-color:var(--ok);color:#69f0ae;}
 
 .banner{
-  display:none;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:0.88rem;
+  display:none;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:0.86rem;
 }
 .banner.ok{display:block;background:rgba(0,230,118,0.12);border:1px solid var(--ok);color:#69f0ae;}
 .banner.err{display:block;background:rgba(255,82,82,0.14);border:1px solid var(--err);color:#ff8a80;}
+
+/* Live Tester Panel */
+.tester-bar{
+  display:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;
+  background:rgba(0,230,118,0.08);border:1px solid rgba(0,230,118,0.4);border-radius:10px;
+  padding:10px 16px;margin-bottom:14px;font-size:0.86rem;
+}
+.tester-bar.open{display:flex;}
+.tester-readout code{
+  background:#121820;color:#69f0ae;padding:2px 7px;border-radius:5px;
+  font-family:Consolas,monospace;font-weight:700;
+}
 
 /* Full-Size 104-Key ANSI Keyboard Case */
 .kb-scroll{overflow-x:auto;padding-bottom:6px;}
@@ -992,7 +1025,6 @@ button:hover{border-color:var(--accent);color:#fff;}
 .kb-spacer{height:100%;flex:0 0 auto;}
 .kb-empty-row{height:calc(var(--pitch) - var(--gap));}
 
-/* Numpad Header & 4x5 Grid */
 .numpad-leds{
   height:calc(var(--pitch) - var(--gap));
   margin-bottom:calc(var(--pitch) * 0.28);
@@ -1009,7 +1041,6 @@ button:hover{border-color:var(--accent);color:#fff;}
   gap:var(--gap);
 }
 
-/* Keycap Styling */
 .key{
   position:relative;
   background:linear-gradient(180deg,#2e3440 0%,#242933 100%);
@@ -1038,18 +1069,56 @@ button:hover{border-color:var(--accent);color:#fff;}
   color:#fff;
 }
 .key.has-script::after{
-  content:'';position:absolute;top:4px;right:4px;
+  content:"";position:absolute;top:4px;right:4px;
   width:6px;height:6px;border-radius:50%;
   background:var(--accent);box-shadow:0 0 6px var(--accent);
 }
+.key.live-down{
+  background:linear-gradient(180deg,#00c853 0%,#009624 100%)!important;
+  color:#08120c!important;border-color:#b9f6ca!important;
+  transform:translateY(1px);border-bottom-width:1px;
+  box-shadow:0 0 16px rgba(0,230,118,0.75)!important;z-index:4;
+}
 
-/* Selected Key Bar below Keyboard */
 .inspect-bar{
   margin-top:14px;background:var(--panel);border:1px solid var(--border);border-radius:10px;
   padding:12px 18px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
 }
 .inspect-info{font-size:0.88rem;color:var(--muted);}
 .inspect-info b{color:var(--accent);}
+
+/* Summary Table Section */
+.summary-panel{
+  margin-top:18px;background:var(--panel);border:1px solid var(--border);
+  border-radius:12px;padding:18px 20px;box-shadow:0 8px 24px rgba(0,0,0,0.3);
+}
+.summary-hdr{
+  display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;
+  margin-bottom:12px;
+}
+.summary-hdr h3{margin:0;font-size:1.02rem;color:var(--accent);}
+.table-wrap{overflow-x:auto;}
+table{width:100%;border-collapse:collapse;font-size:0.85rem;}
+th,td{padding:11px 12px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top;}
+th{background:var(--panel-2);color:var(--accent);font-weight:600;}
+tr:hover td{background:rgba(255,255,255,0.02);}
+.key-chip{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:6px;
+  background:#232a38;border:1px solid #3c475e;color:#fff;font-weight:700;cursor:pointer;
+}
+.key-chip:hover{border-color:var(--accent);color:var(--accent);}
+.ev-tag{
+  display:inline-block;padding:2px 7px;border-radius:5px;font-size:0.74rem;
+  margin:0 4px 4px 0;background:#1d2533;border:1px solid #32415a;color:#9fd8e5;
+  font-family:Consolas,monospace;
+}
+.ev-tag.fast{border-color:rgba(0,230,118,0.45);color:#69f0ae;background:rgba(0,230,118,0.08);}
+.ev-tag.async{border-color:rgba(255,215,64,0.45);color:#ffd740;background:rgba(255,215,64,0.08);}
+.code-preview{
+  margin:0;max-height:110px;overflow:auto;white-space:pre-wrap;
+  background:#11141c;border:1px solid #242b3a;border-radius:6px;padding:7px 10px;
+  font-family:Consolas,monospace;font-size:0.8rem;color:#c9d1d9;line-height:1.4;
+}
 
 /* Right-Click Context Menu */
 .ctx-menu{
@@ -1096,12 +1165,12 @@ button:hover{border-color:var(--accent);color:#fff;}
 }
 .line-nums{
   width:42px;padding:12px 6px;background:#131720;color:#586376;
-  font-family:Consolas,'Courier New',monospace;font-size:0.88rem;line-height:1.5;
+  font-family:Consolas,"Courier New",monospace;font-size:0.88rem;line-height:1.5;
   text-align:right;user-select:none;overflow:hidden;border-right:1px solid #242b3a;
 }
 #scriptEditor{
   flex:1;background:transparent;color:#e6edf3;border:none;outline:none;resize:none;
-  padding:12px;font-family:Consolas,'Courier New',monospace;font-size:0.88rem;line-height:1.5;
+  padding:12px;font-family:Consolas,"Courier New",monospace;font-size:0.88rem;line-height:1.5;
   white-space:pre;overflow:auto;tab-size:4;
 }
 .diag-bar{
@@ -1126,18 +1195,46 @@ button:hover{border-color:var(--accent);color:#fff;}
   <div class="topbar">
     <div class="title-wrap">
       <h2>⌨️ ESP32-S3 KeyScript Studio — Full-Size ANSI (104 Keys)</h2>
-      <p>คลิกขวาที่ปุ่มใดก็ได้บนคีย์บอร์ดเพื่อเลือก <b>Set Script</b> (หรือดับเบิลคลิกที่ปุ่มเพื่อแก้ไขด่วน)</p>
+      <p>คลิกขวาที่ปุ่มเลือก <b>Set Script</b> | ดับเบิลคลิกปุ่มเพื่อแก้ไขด่วน | รองรับ Import/Export โปรไฟล์และ Live Key Tester</p>
     </div>
     <div class="toolbar">
-      <span class="badge" id="ruleCountBadge">Scripted: 0 / 24</span>
-      <span class="badge" id="dirtyBadge" style="display:none;">มีการแก้ไขที่ยังไม่บันทึก</span>
-      <button onclick="loadFromESP()">🔄 โหลดค่าจากบอร์ด</button>
+      <button id="btnLiveTester" class="btn-tester" onclick="toggleLiveTester()">🧪 Live Tester: OFF</button>
+      <button onclick="exportProfileJSON()">📤 Export .json</button>
+      <button onclick="triggerImportJSON()">📥 Import .json</button>
+      <input type="file" id="importFileInput" accept=".json,application/json" style="display:none;" onchange="handleImportFile(event)">
+      <button onclick="loadFromESP(false)">🔄 โหลดค่า</button>
       <button class="btn-danger" onclick="clearAllRules()">🗑️ ล้างทั้งหมด</button>
       <button class="btn-primary" onclick="saveAllToESP()">💾 บันทึกลงบอร์ด (Save to Flash)</button>
     </div>
   </div>
 
+  <div class="status-strip">
+    <div class="strip-left">
+      <span class="pill" id="blePill"><span class="dot"></span><span id="bleText">BLE: กำลังเช็ค...</span></span>
+      <span class="pill" id="ramPill">RAM: -- KB</span>
+      <span class="pill" id="ruleCountBadge">ปุ่มที่มีสคริปต์: 0 / 24</span>
+      <span class="pill dirty" id="dirtyBadge" style="display:none;">⚠️ มีการแก้ไขที่ยังไม่บันทึกลงบอร์ด</span>
+    </div>
+    <div class="strip-right">
+      <div class="meter-wrap" title="ขนาด JSON ที่จะบันทึกลงหน่วยความจำถาวร NVS Flash (สูงสุด 12,288 bytes)">
+        <span style="color:var(--muted);">NVS Payload:</span>
+        <div class="meter-bar"><div class="meter-fill" id="nvsMeterFill"></div></div>
+        <span id="nvsMeterText" style="font-family:Consolas,monospace;">0 / 12288 B</span>
+      </div>
+    </div>
+  </div>
+
   <div id="bannerBox" class="banner"></div>
+
+  <div id="testerBar" class="tester-bar">
+    <div class="tester-readout" id="testerReadout">
+      🟢 <b>โหมดทดสอบปุ่มทำงานอยู่:</b> ลองกดปุ่มบนคีย์บอร์ดของคุณเพื่อเช็คชื่อปุ่มและรหัส HID บนผังด้านล่างได้เลย
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button id="btnEditLastTested" onclick="editLastTestedKey()" disabled>📝 Set Script ปุ่มที่เพิ่งกด</button>
+      <button onclick="toggleLiveTester()">ปิดโหมดทดสอบ</button>
+    </div>
+  </div>
 
   <div class="kb-scroll">
     <div class="kb-case">
@@ -1156,10 +1253,32 @@ button:hover{border-color:var(--accent);color:#fff;}
 
   <div class="inspect-bar">
     <div class="inspect-info" id="inspectText">
-      คลิกซ้ายเลือกปุ่มเพื่อดูสถานะ หรือ <b>คลิกขวาที่ปุ่ม -> Set Script</b> เพื่อเขียนสคริปต์ควบคุม
+      คลิกซ้ายเลือกปุ่มเพื่อดูสถานะ หรือ <b>คลิกขวาที่ปุ่ม -&gt; Set Script</b> เพื่อเขียนสคริปต์ควบคุม
     </div>
     <div style="display:flex;gap:8px;">
       <button id="btnQuickEdit" onclick="openEditorForSelected()" disabled>📝 Set Script ปุ่มที่เลือก</button>
+    </div>
+  </div>
+
+  <!-- Summary Table of Scripted Keys -->
+  <div class="summary-panel">
+    <div class="summary-hdr">
+      <h3>📋 ตารางสรุปปุ่มที่ตั้งค่า KeyScript ไว้ (<span id="summaryCount">0</span> ปุ่ม)</h3>
+      <input type="text" id="searchFilter" placeholder="🔍 ค้นหาชื่อปุ่ม หรือคำสั่งในสคริปต์..." style="width:280px;" oninput="renderSummaryTable()">
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:140px;">ปุ่ม (Key)</th>
+            <th style="width:240px;">อีเวนต์ &amp; โหมดการทำงาน</th>
+            <th>สคริปต์ (KeyScript Preview)</th>
+            <th style="width:90px;">ขนาด</th>
+            <th style="width:175px;">จัดการด่วน</th>
+          </tr>
+        </thead>
+        <tbody id="summaryTableBody"></tbody>
+      </table>
     </div>
   </div>
 </div>
@@ -1226,17 +1345,15 @@ button:hover{border-color:var(--accent);color:#fff;}
 const MAX_RULES = 24;
 const MAX_BYTES = 511;
 const MAX_OPS = 48;
+const MAX_NVS_BYTES = 12288;
 
-// 104-Key ANSI Layout Definition: [hex, scriptName, mainLabel, topSubLabel, widthU, cssClass]
 const MAIN_ROWS = [
-  // R0: Function Row (15U)
   [
     ["29","Esc","Esc","",1,"mod"], {gap:1},
     ["3A","F1","F1","",1,""], ["3B","F2","F2","",1,""], ["3C","F3","F3","",1,""], ["3D","F4","F4","",1,""], {gap:0.5},
     ["3E","F5","F5","",1,"fn2"], ["3F","F6","F6","",1,"fn2"], ["40","F7","F7","",1,"fn2"], ["41","F8","F8","",1,"fn2"], {gap:0.5},
     ["42","F9","F9","",1,""], ["43","F10","F10","",1,""], ["44","F11","F11","",1,""], ["45","F12","F12","",1,""]
   ],
-  // R1: Number Row (15U)
   [
     ["35","Grave","\x60","~",1,""],
     ["1E","1","1","!",1,""], ["1F","2","2","@",1,""], ["20","3","3","#",1,""], ["21","4","4","$",1,""], ["22","5","5","%",1,""],
@@ -1244,14 +1361,12 @@ const MAIN_ROWS = [
     ["2D","Minus","-","_",1,""], ["2E","Equal","=","+",1,""],
     ["2A","Backspace","Backspace","",2,"mod"]
   ],
-  // R2: QWERTY Row (15U)
   [
     ["2B","Tab","Tab","",1.5,"mod"],
     ["14","Q","Q","",1,""], ["1A","W","W","",1,""], ["08","E","E","",1,""], ["15","R","R","",1,""], ["17","T","T","",1,""],
     ["1C","Y","Y","",1,""], ["18","U","U","",1,""], ["0C","I","I","",1,""], ["12","O","O","",1,""], ["13","P","P","",1,""],
     ["2F","LBracket","[","{",1,""], ["30","RBracket","]","}",1,""], ["31","Backslash","\x5C","|",1.5,""]
   ],
-  // R3: ASDF Row (15U)
   [
     ["39","CapsLock","Caps Lock","",1.75,"mod"],
     ["04","A","A","",1,""], ["16","S","S","",1,""], ["07","D","D","",1,""], ["09","F","F","",1,""], ["0A","G","G","",1,""],
@@ -1259,7 +1374,6 @@ const MAIN_ROWS = [
     ["33","Semicolon",";",":",1,""], ["34","Quote","\x27","\x22",1,""],
     ["28","Enter","Enter","",2.25,"accent"]
   ],
-  // R4: ZXCV Row (15U)
   [
     ["E1","LShift","Shift","",2.25,"mod"],
     ["1D","Z","Z","",1,""], ["1B","X","X","",1,""], ["06","C","C","",1,""], ["19","V","V","",1,""], ["05","B","B","",1,""],
@@ -1267,7 +1381,6 @@ const MAIN_ROWS = [
     ["36","Comma",",","<",1,""], ["37","Period",".",">",1,""], ["38","Slash","/","?",1,""],
     ["E5","RShift","Shift","",2.75,"mod"]
   ],
-  // R5: Bottom Row (15U)
   [
     ["E0","LCtrl","Ctrl","",1.25,"mod"], ["E3","LWin","Win","",1.25,"mod"], ["E2","LAlt","Alt","",1.25,"mod"],
     ["2C","Space","Space","",6.25,""],
@@ -1284,7 +1397,6 @@ const NAV_ROWS = [
   [ ["50","Left","◀","",1,"arr"], ["51","Down","▼","",1,"arr"], ["4F","Right","▶","",1,"arr"] ]
 ];
 
-// [hex, scriptName, mainLabel, subLabel, colSpan, rowSpan, cssClass]
 const NUMPAD_KEYS = [
   ["53","NumLock","Num","",1,1,"mod"], ["54","KP_Slash","/","",1,1,"mod"], ["55","KP_Asterisk","*","",1,1,"mod"], ["56","KP_Minus","-","",1,1,"mod"],
   ["5F","KP_7","7","Home",1,1,""], ["60","KP_8","8","▲",1,1,""], ["61","KP_9","9","PgUp",1,1,""], ["57","KP_Plus","+","",1,2,"mod"],
@@ -1301,16 +1413,38 @@ const ALIAS_MAP = {
   "caps":"39","bksp":"2A","return":"28","spacebar":"2C","delete":"4C","insert":"49"
 };
 
+// Mapping W3C KeyboardEvent.code -> ANSI 104 HID Hex
+const BROWSER_CODE_TO_HEX = {
+  Escape:"29", F1:"3A", F2:"3B", F3:"3C", F4:"3D", F5:"3E", F6:"3F", F7:"40", F8:"41", F9:"42", F10:"43", F11:"44", F12:"45",
+  PrintScreen:"46", ScrollLock:"47", Pause:"48",
+  Backquote:"35", Digit1:"1E", Digit2:"1F", Digit3:"20", Digit4:"21", Digit5:"22",
+  Digit6:"23", Digit7:"24", Digit8:"25", Digit9:"26", Digit0:"27", Minus:"2D", Equal:"2E", Backspace:"2A",
+  Insert:"49", Home:"4A", PageUp:"4B", NumLock:"53", NumpadDivide:"54", NumpadMultiply:"55", NumpadSubtract:"56",
+  Tab:"2B", KeyQ:"14", KeyW:"1A", KeyE:"08", KeyR:"15", KeyT:"17", KeyY:"1C", KeyU:"18", KeyI:"0C", KeyO:"12", KeyP:"13",
+  BracketLeft:"2F", BracketRight:"30", Backslash:"31", Delete:"4C", End:"4D", PageDown:"4E",
+  Numpad7:"5F", Numpad8:"60", Numpad9:"61", NumpadAdd:"57",
+  CapsLock:"39", KeyA:"04", KeyS:"16", KeyD:"07", KeyF:"09", KeyG:"0A", KeyH:"0B", KeyJ:"0D", KeyK:"0E", KeyL:"0F",
+  Semicolon:"33", Quote:"34", Enter:"28", Numpad4:"5C", Numpad5:"5D", Numpad6:"5E",
+  ShiftLeft:"E1", KeyZ:"1D", KeyX:"1B", KeyC:"06", KeyV:"19", KeyB:"05", KeyN:"11", KeyM:"10",
+  Comma:"36", Period:"37", Slash:"38", ShiftRight:"E5", ArrowUp:"52",
+  Numpad1:"59", Numpad2:"5A", Numpad3:"5B", NumpadEnter:"58",
+  ControlLeft:"E0", MetaLeft:"E3", OSLeft:"E3", AltLeft:"E2", Space:"2C",
+  AltRight:"E6", MetaRight:"E7", OSRight:"E7", ContextMenu:"65", ControlRight:"E4",
+  ArrowLeft:"50", ArrowDown:"51", ArrowRight:"4F", Numpad0:"62", NumpadDecimal:"63"
+};
+
 const ALL_KEYS = [];
 const HEX_TO_KEY = {};
 const NAME_TO_HEX = {};
 
-let rules = []; // [{trigger:"04", key:"A", script:"..."}]
+let rules = [];
 let isDirty = false;
 let selectedKey = null;
 let ctxKey = null;
 let modalKey = null;
 let copiedScript = "";
+let liveTesterOn = false;
+let lastTestedKey = null;
 
 function registerKey(kObj){
   ALL_KEYS.push(kObj);
@@ -1326,15 +1460,15 @@ function createKeyElement(hex, name, mainLbl, topLbl, cls){
   const kObj = {hex: hex.toUpperCase(), name, mainLbl, topLbl};
   registerKey(kObj);
 
-  const el = document.createElement('div');
-  el.className = 'key' + (cls ? ' ' + cls : '') + (topLbl ? ' dual' : '');
+  const el = document.createElement("div");
+  el.className = "key" + (cls ? " " + cls : "") + (topLbl ? " dual" : "");
   el.dataset.hex = kObj.hex;
   if(topLbl){
-    const sTop = document.createElement('span');
-    sTop.className = 'top-lbl';
+    const sTop = document.createElement("span");
+    sTop.className = "top-lbl";
     sTop.textContent = topLbl;
-    const sMain = document.createElement('span');
-    sMain.className = 'main-lbl';
+    const sMain = document.createElement("span");
+    sMain.className = "main-lbl";
     sMain.textContent = mainLbl;
     el.appendChild(sTop);
     el.appendChild(sMain);
@@ -1342,16 +1476,16 @@ function createKeyElement(hex, name, mainLbl, topLbl, cls){
     el.textContent = mainLbl;
   }
 
-  el.addEventListener('click', (e) => {
+  el.addEventListener("click", (e) => {
     e.stopPropagation();
     selectKey(kObj);
   });
-  el.addEventListener('dblclick', (e) => {
+  el.addEventListener("dblclick", (e) => {
     e.stopPropagation();
     selectKey(kObj);
     openEditorModal(kObj);
   });
-  el.addEventListener('contextmenu', (e) => {
+  el.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     e.stopPropagation();
     selectKey(kObj);
@@ -1366,17 +1500,17 @@ function buildKeyboardDOM(){
     const zone = document.getElementById(containerId);
     rowsData.forEach((row, rIdx) => {
       if(row.length === 1 && row[0].emptyRow){
-        const empty = document.createElement('div');
-        empty.className = 'kb-empty-row';
+        const empty = document.createElement("div");
+        empty.className = "kb-empty-row";
         zone.appendChild(empty);
         return;
       }
-      const rEl = document.createElement('div');
-      rEl.className = 'kb-row' + (rIdx === 0 ? ' fn-row' : '');
+      const rEl = document.createElement("div");
+      rEl.className = "kb-row" + (rIdx === 0 ? " fn-row" : "");
       row.forEach(item => {
         if(item.gap){
-          const sp = document.createElement('div');
-          sp.className = 'kb-spacer';
+          const sp = document.createElement("div");
+          sp.className = "kb-spacer";
           sp.style.width = unitCss(item.gap);
           rEl.appendChild(sp);
         } else {
@@ -1390,10 +1524,10 @@ function buildKeyboardDOM(){
     });
   };
 
-  renderRows(MAIN_ROWS, 'zoneMain');
-  renderRows(NAV_ROWS, 'zoneNav');
+  renderRows(MAIN_ROWS, "zoneMain");
+  renderRows(NAV_ROWS, "zoneNav");
 
-  const npGrid = document.getElementById('gridNumpad');
+  const npGrid = document.getElementById("gridNumpad");
   NUMPAD_KEYS.forEach(item => {
     const [hex, name, mainLbl, subLbl, cSpan, rSpan, cls] = item;
     const kEl = createKeyElement(hex, name, mainLbl, subLbl, cls);
@@ -1406,14 +1540,11 @@ function buildKeyboardDOM(){
     NAME_TO_HEX[alias] = hex;
   });
 
-  // Populate key dropdowns inside Modal
-  const insSel = document.getElementById('insertKeySelect');
-  const pairSel = document.getElementById('pairKeySelect');
+  const insSel = document.getElementById("insertKeySelect");
+  const pairSel = document.getElementById("pairKeySelect");
   ALL_KEYS.forEach(k => {
-    const opt1 = new Option(`${k.name} (0x${k.hex})`, k.name);
-    const opt2 = new Option(`คู่กับ: ${k.name}`, k.name);
-    insSel.add(opt1);
-    pairSel.add(opt2);
+    insSel.add(new Option(`${k.name} (0x${k.hex})`, k.name));
+    pairSel.add(new Option(`คู่กับ: ${k.name}`, k.name));
   });
 }
 
@@ -1422,89 +1553,331 @@ function defaultScriptFor(keyName){
 }
 
 function findRuleByHex(hex){
-  return rules.find(r => (r.trigger || '').toUpperCase() === hex.toUpperCase());
+  return rules.find(r => (r.trigger || "").toUpperCase() === hex.toUpperCase());
+}
+
+function computeSerializedBytes(arr){
+  return new TextEncoder().encode(JSON.stringify(arr)).length;
+}
+
+function updateNvsMeter(){
+  const used = computeSerializedBytes(rules);
+  const pct = Math.min(100, (used / MAX_NVS_BYTES) * 100);
+  const fill = document.getElementById("nvsMeterFill");
+  fill.style.width = pct.toFixed(1) + "%";
+  fill.className = "meter-fill" + (pct > 90 ? " crit" : (pct > 70 ? " warn" : ""));
+  document.getElementById("nvsMeterText").textContent = `${used} / ${MAX_NVS_BYTES} B`;
 }
 
 function markDirty(val){
   isDirty = val;
-  document.getElementById('dirtyBadge').style.display = val ? 'inline-block' : 'none';
+  document.getElementById("dirtyBadge").style.display = val ? "inline-flex" : "none";
 }
 
 function showBanner(msg, isErr){
-  const b = document.getElementById('bannerBox');
-  b.className = 'banner ' + (isErr ? 'err' : 'ok');
+  const b = document.getElementById("bannerBox");
+  b.className = "banner " + (isErr ? "err" : "ok");
   b.textContent = msg;
 }
 
-function refreshKeyboardHighlights(){
+function escapeHtml(str){
+  return (str || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function refreshUI(){
   ALL_KEYS.forEach(k => {
     const r = findRuleByHex(k.hex);
     if(r){
-      k.el.classList.add('has-script');
+      k.el.classList.add("has-script");
       k.el.title = `[${k.name} — Custom Script]\n${r.script}`;
     } else {
-      k.el.classList.remove('has-script');
+      k.el.classList.remove("has-script");
       k.el.title = `${k.name} (0x${k.hex}) — Default Pass-through\nคลิกขวาเพื่อ Set Script`;
     }
-    k.el.classList.toggle('selected', selectedKey && selectedKey.hex === k.hex);
+    k.el.classList.toggle("selected", Boolean(selectedKey && selectedKey.hex === k.hex));
   });
-  document.getElementById('ruleCountBadge').textContent = `Scripted: ${rules.length} / ${MAX_RULES}`;
+  document.getElementById("ruleCountBadge").textContent = `ปุ่มที่มีสคริปต์: ${rules.length} / ${MAX_RULES}`;
+  updateNvsMeter();
   updateInspectBar();
+  renderSummaryTable();
 }
 
 function selectKey(kObj){
   selectedKey = kObj;
-  document.getElementById('btnQuickEdit').disabled = false;
-  refreshKeyboardHighlights();
+  document.getElementById("btnQuickEdit").disabled = false;
+  refreshUI();
 }
 
 function updateInspectBar(){
-  const el = document.getElementById('inspectText');
+  const el = document.getElementById("inspectText");
   if(!selectedKey){
-    el.innerHTML = 'คลิกซ้ายเลือกปุ่มเพื่อดูสถานะ หรือ <b>คลิกขวาที่ปุ่ม -> Set Script</b> เพื่อเขียนสคริปต์ควบคุม';
+    el.innerHTML = "คลิกซ้ายเลือกปุ่มเพื่อดูสถานะ หรือ <b>คลิกขวาที่ปุ่ม -&gt; Set Script</b> เพื่อเขียนสคริปต์ควบคุม";
     return;
   }
   const r = findRuleByHex(selectedKey.hex);
-  const statusTxt = r ? '<span style="color:#00e676;font-weight:700;">ตั้งค่า Custom Script ไว้แล้ว</span>' : '<span>ค่าเริ่มต้น (Default Pass-through)</span>';
-  el.innerHTML = `ปุ่มที่เลือก: <b>${selectedKey.name}</b> (HID <code>0x${selectedKey.hex}</code>) — สถานะ: ${statusTxt}`;
+  const statusTxt = r
+    ? `<span style="color:#00e676;font-weight:700;">ตั้งค่า Custom Script ไว้แล้ว (${new TextEncoder().encode(r.script).length} B)</span>`
+    : "<span>ค่าเริ่มต้น (Default Pass-through)</span>";
+  el.innerHTML = `ปุ่มที่เลือก: <b>${selectedKey.name}</b> (ชื่อใช้ในสคริปต์: <code>${selectedKey.name}</code> | HID <code>0x${selectedKey.hex}</code>) — สถานะ: ${statusTxt}`;
 }
 
 function openEditorForSelected(){
   if(selectedKey) openEditorModal(selectedKey);
 }
 
+/* Summary Table */
+function renderSummaryTable(){
+  const tbody = document.getElementById("summaryTableBody");
+  const q = (document.getElementById("searchFilter").value || "").trim().toLowerCase();
+  document.getElementById("summaryCount").textContent = String(rules.length);
+
+  const filtered = rules.filter(r => {
+    const kObj = HEX_TO_KEY[(r.trigger || "").toUpperCase()];
+    const kName = (kObj ? kObj.name : (r.key || r.trigger || "")).toLowerCase();
+    const hex = (r.trigger || "").toLowerCase();
+    const scr = (r.script || "").toLowerCase();
+    return !q || kName.includes(q) || hex.includes(q) || scr.includes(q);
+  });
+
+  if(!filtered.length){
+    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);text-align:center;padding:22px;">${
+      rules.length ? "ไม่พบสคริปต์ที่ตรงกับคำค้นหา" : "ยังไม่มีปุ่มที่ตั้งสคริปต์ไว้ — คลิกขวาที่ปุ่มใดก็ได้บนคีย์บอร์ดด้านบนแล้วเลือก Set Script"
+    }</td></tr>`;
+    return;
+  }
+
+  let html = "";
+  filtered.forEach(r => {
+    const hex = (r.trigger || "").toUpperCase();
+    const kObj = HEX_TO_KEY[hex];
+    const kName = kObj ? kObj.name : (r.key || hex);
+    const diag = validateKeyScriptJS(r.script || "");
+    const bytes = new TextEncoder().encode(r.script || "").length;
+
+    let badges = "";
+    if(diag.ok){
+      if(diag.counts.press > 0) badges += `<span class="ev-tag">on_press (${diag.counts.press})</span>`;
+      if(diag.counts.release > 0) badges += `<span class="ev-tag">on_release (${diag.counts.release})</span>`;
+      if(diag.counts.hold > 0) badges += `<span class="ev-tag">on_hold (${diag.counts.hold})</span>`;
+      badges += diag.hasDelay
+        ? `<span class="ev-tag async">⏱️ Async Delay</span>`
+        : `<span class="ev-tag fast">⚡ Zero-Latency</span>`;
+    } else {
+      badges = `<span class="ev-tag" style="border-color:#ff5252;color:#ff8a80;">Syntax Error</span>`;
+    }
+
+    html += `<tr>
+      <td><span class="key-chip" onclick="focusAndEditHex('${hex}')">${escapeHtml(kName)} <small style="color:#8b949e;">0x${hex}</small></span></td>
+      <td>${badges}</td>
+      <td><pre class="code-preview">${escapeHtml(r.script || "")}</pre></td>
+      <td style="font-family:Consolas,monospace;color:var(--muted);">${bytes} B</td>
+      <td>
+        <button onclick="focusAndEditHex('${hex}')" style="padding:5px 9px;font-size:0.78rem;">📝 แก้ไข</button>
+        <button onclick="copyByHex('${hex}')" style="padding:5px 9px;font-size:0.78rem;">📋</button>
+        <button class="btn-danger" onclick="deleteByHex('${hex}')" style="padding:5px 9px;font-size:0.78rem;">🗑️</button>
+      </td>
+    </tr>`;
+  });
+  tbody.innerHTML = html;
+}
+
+function focusAndEditHex(hex){
+  const kObj = HEX_TO_KEY[hex];
+  if(!kObj) return;
+  selectKey(kObj);
+  openEditorModal(kObj);
+}
+
+function copyByHex(hex){
+  const r = findRuleByHex(hex);
+  const kObj = HEX_TO_KEY[hex];
+  if(!r) return;
+  copiedScript = r.script;
+  if(navigator.clipboard) navigator.clipboard.writeText(copiedScript).catch(()=>{});
+  showBanner(`คัดลอกสคริปต์ของปุ่ม ${kObj ? kObj.name : hex} แล้ว`, false);
+}
+
+function deleteByHex(hex){
+  const kObj = HEX_TO_KEY[hex];
+  removeRuleInMemory(hex);
+  markDirty(true);
+  refreshUI();
+  showBanner(`ลบสคริปต์ปุ่ม ${kObj ? kObj.name : hex} ออกจากรายการแล้ว (กด บันทึกลงบอร์ด เพื่อบันทึกถาวร)`, false);
+}
+
+/* Export / Import JSON Profile */
+function exportProfileJSON(){
+  const payload = {
+    app: "ESP32S3_KeyScript_Studio",
+    version: 1,
+    exported_at: new Date().toISOString(),
+    rules: rules.map(r => ({
+      trigger: (r.trigger || "").toUpperCase(),
+      key: (HEX_TO_KEY[(r.trigger || "").toUpperCase()] || {}).name || r.key || r.trigger,
+      script: r.script || ""
+    }))
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {type: "application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "esp32s3_keyscript_profile.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showBanner(`ส่งออกโปรไฟล์สำเร็จ (${rules.length} ปุ่ม)`, false);
+}
+
+function triggerImportJSON(){
+  document.getElementById("importFileInput").click();
+}
+
+function handleImportFile(ev){
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = "";
+  if(!file) return;
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(String(reader.result || ""));
+      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.rules) ? parsed.rules : null);
+      if(!list) throw new Error("รูปแบบไฟล์ JSON ไม่ถูกต้อง (ต้องเป็น Array หรือมีฟิลด์ rules)");
+
+      const dedupMap = new Map();
+      for(let i = 0; i < list.length; i++){
+        const item = list[i] || {};
+        const rawKey = item.key || item.trigger || "";
+        const hex = resolveKeyJS(String(rawKey));
+        if(!hex) throw new Error(`รายการที่ ${i + 1}: ไม่รู้จักปุ่ม '${rawKey}'`);
+        if(typeof item.script !== "string") throw new Error(`รายการที่ ${i + 1} (${rawKey}): ไม่มีข้อมูล script`);
+
+        const check = validateKeyScriptJS(item.script);
+        if(!check.ok) throw new Error(`[ปุ่ม ${HEX_TO_KEY[hex] ? HEX_TO_KEY[hex].name : hex}] ${check.err}`);
+
+        const kName = HEX_TO_KEY[hex] ? HEX_TO_KEY[hex].name : String(rawKey);
+        dedupMap.set(hex, {trigger: hex, key: kName, script: item.script});
+      }
+
+      const importedRules = Array.from(dedupMap.values());
+      if(importedRules.length > MAX_RULES){
+        throw new Error(`จำนวนปุ่มในไฟล์ (${importedRules.length}) เกินขีดจำกัดสูงสุด ${MAX_RULES} ปุ่ม`);
+      }
+      const totalBytes = computeSerializedBytes(importedRules);
+      if(totalBytes > MAX_NVS_BYTES){
+        throw new Error(`ขนาดข้อมูลรวม (${totalBytes} B) เกินความจุ NVS สูงสุด ${MAX_NVS_BYTES} B`);
+      }
+
+      rules = importedRules;
+      markDirty(true);
+      refreshUI();
+      showBanner(`นำเข้าโปรไฟล์สำเร็จ (${rules.length} ปุ่ม) — กด "บันทึกลงบอร์ด" เพื่อเขียนลง NVS Flash`, false);
+    } catch(err){
+      showBanner("นำเข้าไฟล์ .json ไม่สำเร็จ: " + err.message, true);
+    }
+  };
+  reader.readAsText(file, "utf-8");
+}
+
+/* Live Key Tester Mode */
+function clearAllLiveDown(){
+  ALL_KEYS.forEach(k => k.el.classList.remove("live-down"));
+}
+
+function toggleLiveTester(){
+  liveTesterOn = !liveTesterOn;
+  const btn = document.getElementById("btnLiveTester");
+  const bar = document.getElementById("testerBar");
+  btn.classList.toggle("active", liveTesterOn);
+  btn.textContent = liveTesterOn ? "🧪 Live Tester: ON" : "🧪 Live Tester: OFF";
+  bar.classList.toggle("open", liveTesterOn);
+  if(!liveTesterOn){
+    clearAllLiveDown();
+  }
+}
+
+function editLastTestedKey(){
+  if(lastTestedKey){
+    openEditorModal(lastTestedKey);
+  }
+}
+
+window.addEventListener("blur", clearAllLiveDown);
+
+window.addEventListener("keydown", (e) => {
+  if(e.key === "Escape" && !document.getElementById("editorModal").classList.contains("open")){
+    closeCtxMenu();
+  }
+  if(!liveTesterOn) return;
+  if(document.getElementById("editorModal").classList.contains("open")) return;
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+  if(tag === "input" || tag === "textarea" || tag === "select") return;
+
+  const hex = BROWSER_CODE_TO_HEX[e.code];
+  if(!hex) return;
+  e.preventDefault();
+
+  const kObj = HEX_TO_KEY[hex];
+  if(!kObj) return;
+  kObj.el.classList.add("live-down");
+  lastTestedKey = kObj;
+  selectKey(kObj);
+  document.getElementById("btnEditLastTested").disabled = false;
+  const hasScr = findRuleByHex(hex) ? "มี Custom Script" : "Default Pass-through";
+  document.getElementById("testerReadout").innerHTML =
+    `🟢 <b>กดลง (KEYDOWN):</b> ชื่อปุ่มในสคริปต์ <code>${kObj.name}</code> | HID <code>0x${hex}</code> | Browser Code <code>${e.code}</code> (${hasScr})`;
+});
+
+window.addEventListener("keyup", (e) => {
+  if(!liveTesterOn) return;
+  if(document.getElementById("editorModal").classList.contains("open")) return;
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+  if(tag === "input" || tag === "textarea" || tag === "select") return;
+
+  const hex = BROWSER_CODE_TO_HEX[e.code];
+  if(!hex) return;
+  e.preventDefault();
+
+  const kObj = HEX_TO_KEY[hex];
+  if(!kObj) return;
+  kObj.el.classList.remove("live-down");
+  document.getElementById("testerReadout").innerHTML =
+    `⚪ <b>ปล่อยปุ่ม (KEYUP):</b> ชื่อปุ่มในสคริปต์ <code>${kObj.name}</code> | HID <code>0x${hex}</code>`;
+});
+
 /* Context Menu */
 function openCtxMenu(e, kObj){
   ctxKey = kObj;
-  const menu = document.getElementById('ctxMenu');
-  document.getElementById('ctxHeader').textContent = `ปุ่ม: ${kObj.name} (0x${kObj.hex})`;
-  const hasRule = !!findRuleByHex(kObj.hex);
-  document.getElementById('ctxResetItem').classList.toggle('disabled', !hasRule);
-  document.getElementById('ctxPasteItem').classList.toggle('disabled', !copiedScript);
+  const menu = document.getElementById("ctxMenu");
+  document.getElementById("ctxHeader").textContent = `ปุ่ม: ${kObj.name} (0x${kObj.hex})`;
+  const hasRule = Boolean(findRuleByHex(kObj.hex));
+  document.getElementById("ctxResetItem").classList.toggle("disabled", !hasRule);
+  document.getElementById("ctxPasteItem").classList.toggle("disabled", !copiedScript);
 
-  menu.style.display = 'block';
+  menu.style.display = "block";
   const x = Math.min(e.clientX, window.innerWidth - 225);
   const y = Math.min(e.clientY, window.innerHeight - 190);
-  menu.style.left = Math.max(8, x) + 'px';
-  menu.style.top = Math.max(8, y) + 'px';
+  menu.style.left = Math.max(8, x) + "px";
+  menu.style.top = Math.max(8, y) + "px";
 }
 
 function closeCtxMenu(){
-  document.getElementById('ctxMenu').style.display = 'none';
+  document.getElementById("ctxMenu").style.display = "none";
 }
 
 function ctxAction(act){
   const k = ctxKey;
   closeCtxMenu();
   if(!k) return;
-  if(act === 'edit'){
+  if(act === "edit"){
     openEditorModal(k);
-  } else if(act === 'copy'){
+  } else if(act === "copy"){
     const r = findRuleByHex(k.hex);
     copiedScript = r ? r.script : defaultScriptFor(k.name);
     if(navigator.clipboard) navigator.clipboard.writeText(copiedScript).catch(()=>{});
     showBanner(`คัดลอกสคริปต์ของปุ่ม ${k.name} แล้ว`, false);
-  } else if(act === 'paste'){
+  } else if(act === "paste"){
     if(!copiedScript) return;
     const check = validateKeyScriptJS(copiedScript);
     if(!check.ok){
@@ -1513,31 +1886,26 @@ function ctxAction(act){
     }
     if(!upsertRuleInMemory(k, copiedScript)) return;
     markDirty(true);
-    refreshKeyboardHighlights();
+    refreshUI();
     showBanner(`วางสคริปต์ลงปุ่ม ${k.name} แล้ว (กด บันทึกลงบอร์ด เพื่อใช้งานจริง)`, false);
-  } else if(act === 'reset'){
+  } else if(act === "reset"){
     removeRuleInMemory(k.hex);
     markDirty(true);
-    refreshKeyboardHighlights();
+    refreshUI();
     showBanner(`รีเซ็ตปุ่ม ${k.name} กลับเป็นค่าเริ่มต้นแล้ว (กด บันทึกลงบอร์ด เพื่อบันทึก)`, false);
   }
 }
 
-document.addEventListener('click', () => closeCtxMenu());
-document.addEventListener('keydown', (e) => {
-  if(e.key === 'Escape'){
-    closeCtxMenu();
-  }
-});
+document.addEventListener("click", () => closeCtxMenu());
 
-/* Client-Side KeyScript Validator (mirrors C compile_keyscript) */
+/* Client-Side KeyScript Validator */
 function resolveKeyJS(tok){
-  const clean = (tok || '').replace(/\s+/g, '').toLowerCase();
+  const clean = (tok || "").replace(/\s+/g, "").toLowerCase();
   if(!clean) return null;
   if(NAME_TO_HEX[clean]) return NAME_TO_HEX[clean];
-  if(clean.startsWith('0x') && clean.length > 2){
+  if(clean.startsWith("0x") && clean.length > 2){
     const v = parseInt(clean.slice(2), 16);
-    if(!Number.isNaN(v) && v >= 0 && v <= 255 && /^[0-9a-f]+$/.test(clean.slice(2))) return v.toString(16).toUpperCase().padStart(2,'0');
+    if(!Number.isNaN(v) && v >= 0 && v <= 255 && /^[0-9a-f]+$/.test(clean.slice(2))) return v.toString(16).toUpperCase().padStart(2,"0");
   }
   if(clean.length === 2 && /^[0-9a-f]{2}$/.test(clean)){
     return clean.toUpperCase();
@@ -1547,15 +1915,15 @@ function resolveKeyJS(tok){
 
 function parseCondJS(rawCond, lineNo){
   let c = rawCond.trim();
-  if(c.toLowerCase().startsWith('not ')){
+  if(c.toLowerCase().startsWith("not ")){
     c = c.slice(4).trim();
   }
   const cl = c.toLowerCase();
   let inner = null;
-  if(cl.startsWith('is_virt_down(') && cl.endsWith(')')) inner = c.slice(13, -1);
-  else if(cl.startsWith('is_phys_down(') && cl.endsWith(')')) inner = c.slice(13, -1);
-  else if(cl.startsWith('down(') && cl.endsWith(')')) inner = c.slice(5, -1);
-  else if(cl.startsWith('press ')) inner = c.slice(6);
+  if(cl.startsWith("is_virt_down(") && cl.endsWith(")")) inner = c.slice(13, -1);
+  else if(cl.startsWith("is_phys_down(") && cl.endsWith(")")) inner = c.slice(13, -1);
+  else if(cl.startsWith("down(") && cl.endsWith(")")) inner = c.slice(5, -1);
+  else if(cl.startsWith("press ")) inner = c.slice(6);
   else return `บรรทัด ${lineNo}: เงื่อนไข '${rawCond}' ไม่ถูกต้อง (ใช้ is_virt_down(KEY) หรือ is_phys_down(KEY))`;
 
   if(!resolveKeyJS(inner)){
@@ -1565,38 +1933,39 @@ function parseCondJS(rawCond, lineNo){
 }
 
 function validateKeyScriptJS(src){
-  const bytes = new TextEncoder().encode(src || '').length;
+  const bytes = new TextEncoder().encode(src || "").length;
   if(bytes > MAX_BYTES){
     return {ok:false, bytes, err:`ความยาวสคริปต์เกินกำหนด (${bytes} / ${MAX_BYTES} bytes)`};
   }
   const counts = {press:0, release:0, hold:0};
+  let hasDelay = false;
   let cur = null;
-  let stack = []; // {indent, isElse}
-  const lines = (src || '').split(/\r?\n/);
+  let stack = [];
+  const lines = (src || "").split(/\r?\n/);
 
   for(let idx = 0; idx < lines.length; idx++){
     const lineNo = idx + 1;
     let line = lines[idx];
-    const hashPos = line.indexOf('#');
+    const hashPos = line.indexOf("#");
     if(hashPos !== -1) line = line.slice(0, hashPos);
-    const slashPos = line.indexOf('//');
+    const slashPos = line.indexOf("//");
     if(slashPos !== -1) line = line.slice(0, slashPos);
 
     let indent = 0, i = 0;
-    while(i < line.length && (line[i] === ' ' || line[i] === '\t')){
-      indent += (line[i] === '\t') ? 4 : 1;
+    while(i < line.length && (line[i] === " " || line[i] === "\t")){
+      indent += (line[i] === "\t") ? 4 : 1;
       i++;
     }
     const s = line.slice(i).trim();
     if(!s) continue;
 
-    if(indent === 0 && s.endsWith(':')){
+    if(indent === 0 && s.endsWith(":")){
       const hdr = s.slice(0, -1).trim().toLowerCase();
-      if(hdr === 'on_press' || hdr === 'press') cur = 'press';
-      else if(hdr === 'on_release' || hdr === 'release') cur = 'release';
-      else if(hdr === 'on_hold' || hdr === 'hold') cur = 'hold';
-      else if(hdr.startsWith('if press ')) cur = (counts.press === 0) ? 'press' : 'hold';
-      else if(hdr.startsWith('if release ')) cur = 'release';
+      if(hdr === "on_press" || hdr === "press") cur = "press";
+      else if(hdr === "on_release" || hdr === "release") cur = "release";
+      else if(hdr === "on_hold" || hdr === "hold") cur = "hold";
+      else if(hdr.startsWith("if press ")) cur = (counts.press === 0) ? "press" : "hold";
+      else if(hdr.startsWith("if release ")) cur = "release";
       else return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักหัวข้ออีเวนต์ '${s}'`};
       stack = [];
       continue;
@@ -1607,7 +1976,7 @@ function validateKeyScriptJS(src){
     }
 
     const sl = s.toLowerCase();
-    if(sl === 'else:' || sl === 'else'){
+    if(sl === "else:" || sl === "else"){
       while(stack.length && stack[stack.length - 1].indent > indent) stack.pop();
       if(!stack.length || stack[stack.length - 1].indent !== indent || stack[stack.length - 1].isElse){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: 'else:' ไม่มี 'if' ที่ย่อหน้าตรงกัน`};
@@ -1618,7 +1987,7 @@ function validateKeyScriptJS(src){
       continue;
     }
 
-    if(sl.startsWith('elif ') && s.endsWith(':')){
+    if(sl.startsWith("elif ") && s.endsWith(":")){
       while(stack.length && stack[stack.length - 1].indent > indent) stack.pop();
       if(!stack.length || stack[stack.length - 1].indent !== indent || stack[stack.length - 1].isElse || stack.length >= 12){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: 'elif' ไม่มี 'if' ที่ย่อหน้าตรงกัน`};
@@ -1632,7 +2001,7 @@ function validateKeyScriptJS(src){
 
     while(stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
 
-    if(sl.startsWith('if ') && s.endsWith(':')){
+    if(sl.startsWith("if ") && s.endsWith(":")){
       if(stack.length >= 12) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ซ้อนบล็อก if ลึกเกิน 12 ชั้น`};
       const cErr = parseCondJS(s.slice(3, -1), lineNo);
       if(cErr) return {ok:false, bytes, err:cErr};
@@ -1642,27 +2011,29 @@ function validateKeyScriptJS(src){
       continue;
     }
 
-    if(sl === 'pass'){
+    if(sl === "pass"){
       counts[cur] += 1;
       continue;
     }
 
     const parts = s.split(/\s+/);
     const cmd = parts[0].toLowerCase();
-    if((cmd === 'press' || cmd === 'release') && parts.length === 2){
+    if((cmd === "press" || cmd === "release") && parts.length === 2){
       if(!resolveKeyJS(parts[1])) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักชื่อปุ่ม '${parts[1]}'`};
       counts[cur] += 1;
-    } else if(cmd === 'tap' && (parts.length === 2 || parts.length === 3)){
+    } else if(cmd === "tap" && (parts.length === 2 || parts.length === 3)){
       if(!resolveKeyJS(parts[1])) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักชื่อปุ่ม '${parts[1]}'`};
       if(parts.length === 3 && (!/^\d+$/.test(parts[2]) || parseInt(parts[2],10) <= 0)){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: เวลาของ tap ต้องเป็นตัวเลขจำนวนเต็มบวก (ms)`};
       }
       counts[cur] += 3;
-    } else if((cmd === 'delay' || cmd === 'wait' || cmd === 'sleep') && parts.length === 2){
+      hasDelay = true;
+    } else if((cmd === "delay" || cmd === "wait" || cmd === "sleep") && parts.length === 2){
       if(!/^\d+$/.test(parts[1]) || parseInt(parts[1],10) > 10000){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: ค่า delay ต้องอยู่ระหว่าง 0..10000 ms`};
       }
       counts[cur] += 1;
+      hasDelay = true;
     } else {
       return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักคำสั่ง '${s}'`};
     }
@@ -1672,87 +2043,89 @@ function validateKeyScriptJS(src){
     }
   }
 
-  return {ok:true, bytes, counts};
+  if(counts.hold > 0) hasDelay = true;
+  return {ok:true, bytes, counts, hasDelay};
 }
 
-/* Modal Editor Operations */
-const editorEl = document.getElementById('scriptEditor');
-const lineNumsEl = document.getElementById('lineNums');
+/* Modal Editor */
+const editorEl = document.getElementById("scriptEditor");
+const lineNumsEl = document.getElementById("lineNums");
 
 function smartDefaultOppKey(name){
-  const pairs = {A:'D', D:'A', W:'S', S:'W', Left:'Right', Right:'Left', Up:'Down', Down:'Up'};
-  return pairs[name] || (name === 'A' ? 'D' : 'A');
+  const pairs = {A:"D", D:"A", W:"S", S:"W", Left:"Right", Right:"Left", Up:"Down", Down:"Up"};
+  return pairs[name] || (name === "A" ? "D" : "A");
 }
 
 function openEditorModal(kObj){
+  clearAllLiveDown();
   modalKey = kObj;
-  document.getElementById('modalTitle').textContent = `แก้ไขสคริปต์ปุ่ม ${kObj.name} (HID 0x${kObj.hex})`;
-  document.getElementById('pairKeySelect').value = smartDefaultOppKey(kObj.name);
+  document.getElementById("modalTitle").textContent = `แก้ไขสคริปต์ปุ่ม ${kObj.name} (HID 0x${kObj.hex})`;
+  document.getElementById("pairKeySelect").value = smartDefaultOppKey(kObj.name);
   const existing = findRuleByHex(kObj.hex);
   editorEl.value = existing ? existing.script : defaultScriptFor(kObj.name);
-  document.getElementById('editorModal').classList.add('open');
+  document.getElementById("editorModal").classList.add("open");
   updateEditorDiagnostics();
   editorEl.focus();
 }
 
 function closeModal(){
-  document.getElementById('editorModal').classList.remove('open');
+  document.getElementById("editorModal").classList.remove("open");
   modalKey = null;
 }
 
 function updateEditorDiagnostics(){
   const val = editorEl.value;
-  const lineCount = val.split('\n').length;
-  let nums = '';
-  for(let i = 1; i <= lineCount; i++) nums += i + '\n';
+  const lineCount = val.split("\n").length;
+  let nums = "";
+  for(let i = 1; i <= lineCount; i++) nums += i + "\n";
   lineNumsEl.textContent = nums;
 
   const res = validateKeyScriptJS(val);
-  const bar = document.getElementById('diagBar');
-  document.getElementById('byteCount').textContent = `${res.bytes} / ${MAX_BYTES} bytes`;
+  const bar = document.getElementById("diagBar");
+  document.getElementById("byteCount").textContent = `${res.bytes} / ${MAX_BYTES} bytes`;
   if(res.ok){
-    bar.className = 'diag-bar valid';
-    document.getElementById('diagMsg').textContent =
+    bar.className = "diag-bar valid";
+    document.getElementById("diagMsg").textContent =
       `✅ ไวยากรณ์ถูกต้อง (press: ${res.counts.press}, release: ${res.counts.release}, hold: ${res.counts.hold} ops)`;
   } else {
-    bar.className = 'diag-bar invalid';
-    document.getElementById('diagMsg').textContent = `❌ ${res.err}`;
+    bar.className = "diag-bar invalid";
+    document.getElementById("diagMsg").textContent = `❌ ${res.err}`;
   }
   return res;
 }
 
-editorEl.addEventListener('input', updateEditorDiagnostics);
-editorEl.addEventListener('scroll', () => {
+editorEl.addEventListener("input", updateEditorDiagnostics);
+editorEl.addEventListener("scroll", () => {
   lineNumsEl.scrollTop = editorEl.scrollTop;
 });
 
-editorEl.addEventListener('keydown', function(e){
-  if(e.key === 'Tab'){
+editorEl.addEventListener("keydown", function(e){
+  if(e.key === "Tab"){
     e.preventDefault();
     const s = this.selectionStart, end = this.selectionEnd;
     if(e.shiftKey){
       const before = this.value.slice(0, s);
-      const lineStart = before.lastIndexOf('\n') + 1;
-      if(this.value.slice(lineStart, lineStart + 4) === '    '){
+      const lineStart = before.lastIndexOf("\n") + 1;
+      if(this.value.slice(lineStart, lineStart + 4) === "    "){
         this.value = this.value.slice(0, lineStart) + this.value.slice(lineStart + 4);
         this.selectionStart = Math.max(lineStart, s - 4);
         this.selectionEnd = Math.max(lineStart, end - 4);
       }
     } else {
-      this.value = this.value.slice(0, s) + '    ' + this.value.slice(end);
+      this.value = this.value.slice(0, s) + "    " + this.value.slice(end);
       this.selectionStart = this.selectionEnd = s + 4;
     }
     updateEditorDiagnostics();
-  } else if(e.key === 'Enter'){
+  } else if(e.key === "Enter"){
     e.preventDefault();
     const s = this.selectionStart, end = this.selectionEnd;
     const before = this.value.slice(0, s);
-    const lineStart = before.lastIndexOf('\n') + 1;
+    const lineStart = before.lastIndexOf("\n") + 1;
     const curLine = before.slice(lineStart);
     const matchIndent = curLine.match(/^[ ]*/)[0];
-    const trimmed = curLine.replace(/(#|\/\/).*$/, '').trimEnd();
-    const extra = trimmed.endsWith(':') ? '    ' : '';
-    const ins = '\n' + matchIndent + extra;
+    const trimmed = curLine.replace(/(#|\/\/).*$/, "").trimEnd();
+    const extra = trimmed.endsWith(":") ? "    " : "";
+    const ins = "\n" + matchIndent + extra;
     this.value = this.value.slice(0, s) + ins + this.value.slice(end);
     this.selectionStart = this.selectionEnd = s + ins.length;
     updateEditorDiagnostics();
@@ -1762,10 +2135,10 @@ editorEl.addEventListener('keydown', function(e){
 function applyTemplate(kind){
   if(!modalKey) return;
   const k = modalKey.name;
-  const opp = document.getElementById('pairKeySelect').value || 'D';
-  if(kind === 'default'){
+  const opp = document.getElementById("pairKeySelect").value || "D";
+  if(kind === "default"){
     editorEl.value = defaultScriptFor(k);
-  } else if(kind === 'socd'){
+  } else if(kind === "socd"){
     editorEl.value =
 `on_press:
     if is_virt_down(${opp}):
@@ -1781,7 +2154,7 @@ on_release:
 
 on_hold:
     pass`;
-  } else if(kind === 'turbo'){
+  } else if(kind === "turbo"){
     editorEl.value =
 `on_press:
     press ${k}
@@ -1792,7 +2165,7 @@ on_release:
 on_hold:
     tap ${k} 15
     delay 25`;
-  } else if(kind === 'combo'){
+  } else if(kind === "combo"){
     editorEl.value =
 `on_press:
     press LCtrl
@@ -1809,7 +2182,7 @@ on_hold:
 }
 
 function insertSelectedKeyName(){
-  const name = document.getElementById('insertKeySelect').value;
+  const name = document.getElementById("insertKeySelect").value;
   const s = editorEl.selectionStart, end = editorEl.selectionEnd;
   editorEl.value = editorEl.value.slice(0, s) + name + editorEl.value.slice(end);
   editorEl.selectionStart = editorEl.selectionEnd = s + name.length;
@@ -1818,21 +2191,29 @@ function insertSelectedKeyName(){
 }
 
 function upsertRuleInMemory(kObj, scriptText){
-  const idx = rules.findIndex(r => (r.trigger || '').toUpperCase() === kObj.hex);
+  const idx = rules.findIndex(r => (r.trigger || "").toUpperCase() === kObj.hex);
+  const candidate = rules.slice();
+  const entry = {trigger: kObj.hex, key: kObj.name, script: scriptText};
   if(idx >= 0){
-    rules[idx] = {trigger: kObj.hex, key: kObj.name, script: scriptText};
-    return true;
+    candidate[idx] = entry;
+  } else {
+    if(candidate.length >= MAX_RULES){
+      alert(`ตั้งค่าสคริปต์คัสตอมได้สูงสุด ${MAX_RULES} ปุ่มครับ กรุณาคลิกขวา Reset ปุ่มที่ไม่ได้ใช้ก่อน`);
+      return false;
+    }
+    candidate.push(entry);
   }
-  if(rules.length >= MAX_RULES){
-    alert(`ตั้งค่าสคริปต์คัสตอมได้สูงสุด ${MAX_RULES} ปุ่มครับ กรุณาคลิกขวา Reset ปุ่มที่ไม่ได้ใช้ก่อน`);
+  const bytes = computeSerializedBytes(candidate);
+  if(bytes > MAX_NVS_BYTES){
+    alert(`ขนาดข้อมูลรวม (${bytes} B) เกินความจุ NVS สูงสุด (${MAX_NVS_BYTES} B) กรุณาย่อสคริปต์บางปุ่มลงครับ`);
     return false;
   }
-  rules.push({trigger: kObj.hex, key: kObj.name, script: scriptText});
+  rules = candidate;
   return true;
 }
 
 function removeRuleInMemory(hex){
-  rules = rules.filter(r => (r.trigger || '').toUpperCase() !== hex.toUpperCase());
+  rules = rules.filter(r => (r.trigger || "").toUpperCase() !== hex.toUpperCase());
 }
 
 function resetCurrentModalKey(){
@@ -1840,7 +2221,7 @@ function resetCurrentModalKey(){
   const kName = modalKey.name;
   removeRuleInMemory(modalKey.hex);
   markDirty(true);
-  refreshKeyboardHighlights();
+  refreshUI();
   closeModal();
   showBanner(`รีเซ็ตปุ่ม ${kName} กลับเป็นค่าเริ่มต้นแล้ว (กด บันทึกลงบอร์ด เพื่อบันทึกถาวร)`, false);
 }
@@ -1849,13 +2230,13 @@ function applyModalScript(saveNow){
   if(!modalKey) return;
   const res = updateEditorDiagnostics();
   if(!res.ok){
-    alert('กรุณาแก้ไขข้อผิดพลาดของสคริปต์ก่อนครับ:\n' + res.err);
+    alert("กรุณาแก้ไขข้อผิดพลาดของสคริปต์ก่อนครับ:\n" + res.err);
     return;
   }
   if(!upsertRuleInMemory(modalKey, editorEl.value)) return;
   const kName = modalKey.name;
   markDirty(true);
-  refreshKeyboardHighlights();
+  refreshUI();
   closeModal();
   if(saveNow){
     saveAllToESP();
@@ -1866,51 +2247,79 @@ function applyModalScript(saveNow){
 
 function clearAllRules(){
   if(!rules.length) return;
-  if(!confirm('ต้องการล้างสคริปต์คัสตอมทั้งหมดกลับเป็นค่าเริ่มต้นใช่หรือไม่?')) return;
+  if(!confirm("ต้องการล้างสคริปต์คัสตอมทั้งหมดกลับเป็นค่าเริ่มต้นใช่หรือไม่?")) return;
   rules = [];
   markDirty(true);
-  refreshKeyboardHighlights();
-  showBanner('ล้างรายการสคริปต์บนหน้าเว็บแล้ว (กด บันทึกลงบอร์ด เพื่อยืนยันลง NVS)', false);
+  refreshUI();
+  showBanner("ล้างรายการสคริปต์บนหน้าเว็บแล้ว (กด บันทึกลงบอร์ด เพื่อยืนยันลง NVS)", false);
 }
 
 function saveAllToESP(){
-  fetch('/api/save', {
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
+  const used = computeSerializedBytes(rules);
+  if(used > MAX_NVS_BYTES){
+    showBanner(`บันทึกไม่ได้: ขนาด JSON รวม (${used} B) เกินเพดาน NVS (${MAX_NVS_BYTES} B)`, true);
+    return;
+  }
+  fetch("/api/save", {
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
     body: JSON.stringify(rules)
   })
   .then(async r => {
     const t = await r.text();
-    if(!r.ok) throw new Error(t || 'Save failed');
+    if(!r.ok) throw new Error(t || "Save failed");
     return t;
   })
   .then(() => {
     markDirty(false);
     showBanner(`คอมไพล์และบันทึกสคริปต์ทั้ง ${rules.length} ปุ่มลง NVS Flash สำเร็จ!`, false);
     loadFromESP(true);
+    pollBoardStatus();
   })
   .catch(err => {
-    showBanner('บันทึกลงบอร์ดไม่สำเร็จ: ' + err.message, true);
+    showBanner("บันทึกลงบอร์ดไม่สำเร็จ: " + err.message, true);
   });
 }
 
 function loadFromESP(silent){
-  fetch('/api/get')
+  fetch("/api/get")
   .then(r => r.json())
   .then(data => {
     rules = Array.isArray(data) ? data : [];
     markDirty(false);
-    refreshKeyboardHighlights();
+    refreshUI();
     if(!silent) showBanner(`โหลดข้อมูลสคริปต์จากบอร์ดเรียบร้อย (${rules.length} ปุ่ม)`, false);
   })
   .catch(err => {
-    showBanner('ไม่สามารถโหลดข้อมูลจากบอร์ดได้: ' + err.message, true);
+    showBanner("ไม่สามารถโหลดข้อมูลจากบอร์ดได้: " + err.message, true);
   });
 }
 
+function pollBoardStatus(){
+  fetch("/api/status")
+  .then(r => r.json())
+  .then(st => {
+    const blePill = document.getElementById("blePill");
+    const bleText = document.getElementById("bleText");
+    if(st.ble_connected){
+      blePill.classList.add("online");
+      bleText.textContent = "BLE HID: เชื่อมต่อแล้ว";
+    } else {
+      blePill.classList.remove("online");
+      bleText.textContent = "BLE HID: รอการเชื่อมต่อ";
+    }
+    if(typeof st.free_heap === "number"){
+      document.getElementById("ramPill").textContent = `Free RAM: ${(st.free_heap / 1024).toFixed(1)} KB`;
+    }
+  })
+  .catch(() => {});
+}
+
 buildKeyboardDOM();
-refreshKeyboardHighlights();
+refreshUI();
 loadFromESP(true);
+pollBoardStatus();
+setInterval(pollBoardStatus, 4000);
 </script>
 </body>
 </html>)rawhtml";
@@ -1920,8 +2329,10 @@ static esp_err_t get_html_handler(httpd_req_t *req) {
     return httpd_resp_send(req, html_page, HTTPD_RESP_USE_STRLEN);
 }
 
-#define NVS_NAMESPACE "remap_cfg"
-#define NVS_KEY_JSON  "scripts_v1"
+#define NVS_NAMESPACE     "remap_cfg"
+#define NVS_KEY_JSON_OLD  "scripts_v1"
+#define NVS_KEY_BLOB      "scripts_b1"
+#define MAX_NVS_PAYLOAD   12288
 
 static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t err_sz) {
     if (err_buf && err_sz > 0) err_buf[0] = '\0';
@@ -1933,7 +2344,11 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
     }
 
     int arr_size = cJSON_GetArraySize(root);
-    int limit = (arr_size > MAX_SCRIPT_RULES) ? MAX_SCRIPT_RULES : arr_size;
+    if (arr_size > MAX_SCRIPT_RULES) {
+        cJSON_Delete(root);
+        if (err_buf) snprintf(err_buf, err_sz, "Too many scripted keys (%d > max %d)", arr_size, MAX_SCRIPT_RULES);
+        return false;
+    }
 
     key_script_rule_t *staging = (key_script_rule_t *)calloc(MAX_SCRIPT_RULES, sizeof(key_script_rule_t));
     if (!staging) {
@@ -1943,7 +2358,7 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
     }
 
     uint8_t valid_count = 0;
-    for (int i = 0; i < limit; i++) {
+    for (int i = 0; i < arr_size; i++) {
         cJSON *item = cJSON_GetArrayItem(root, i);
         cJSON *j_key = cJSON_GetObjectItem(item, "key");
         cJSON *j_trg = cJSON_GetObjectItem(item, "trigger");
@@ -1963,7 +2378,13 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
             return false;
         }
 
-        // หากมีปุ่มซ้ำใน JSON ให้เขียนทับรายการเดิมแทนการสร้างซ้ำ
+        if (strlen(j_scr->valuestring) >= MAX_SCRIPT_TEXT_LEN) {
+            if (err_buf) snprintf(err_buf, err_sz, "[Key %s] Script exceeds %d bytes", get_key_display_name(kcode), MAX_SCRIPT_TEXT_LEN - 1);
+            free(staging);
+            cJSON_Delete(root);
+            return false;
+        }
+
         int target_slot = -1;
         for (uint8_t ex = 0; ex < valid_count; ex++) {
             if (staging[ex].trigger_key == kcode) {
@@ -2006,8 +2427,10 @@ static esp_err_t save_rules_json_to_nvs(const char *json_str) {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (err != ESP_OK) return err;
-    err = nvs_set_str(handle, NVS_KEY_JSON, json_str);
+    size_t len = strlen(json_str) + 1;
+    err = nvs_set_blob(handle, NVS_KEY_BLOB, json_str, len);
     if (err == ESP_OK) {
+        nvs_erase_key(handle, NVS_KEY_JSON_OLD);
         err = nvs_commit(handle);
     }
     nvs_close(handle);
@@ -2019,9 +2442,31 @@ static bool load_rules_from_nvs(void) {
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
         return false;
     }
+
+    // 1. อ่านจาก Multipage Blob ก่อน (รองรับข้อมูลเกิน 4KB ได้อย่างเสถียร)
     size_t required_size = 0;
-    esp_err_t err = nvs_get_str(handle, NVS_KEY_JSON, NULL, &required_size);
-    if (err != ESP_OK || required_size == 0 || required_size > 16384) {
+    esp_err_t err = nvs_get_blob(handle, NVS_KEY_BLOB, NULL, &required_size);
+    if (err == ESP_OK && required_size > 0 && required_size <= MAX_NVS_PAYLOAD + 1) {
+        char *buf = (char *)calloc(1, required_size + 1);
+        if (!buf) {
+            nvs_close(handle);
+            return false;
+        }
+        bool ok = false;
+        char err_msg[128];
+        if (nvs_get_blob(handle, NVS_KEY_BLOB, buf, &required_size) == ESP_OK) {
+            buf[required_size] = '\0';
+            ok = apply_rules_from_json(buf, err_msg, sizeof(err_msg));
+        }
+        free(buf);
+        nvs_close(handle);
+        return ok;
+    }
+
+    // 2. Fallback รองรับข้อมูลเดิมจาก Phase 1-2 ที่เคยเก็บแบบ nvs_set_str
+    required_size = 0;
+    err = nvs_get_str(handle, NVS_KEY_JSON_OLD, NULL, &required_size);
+    if (err != ESP_OK || required_size == 0 || required_size > MAX_NVS_PAYLOAD) {
         nvs_close(handle);
         return false;
     }
@@ -2032,7 +2477,7 @@ static bool load_rules_from_nvs(void) {
     }
     bool ok = false;
     char err_msg[128];
-    if (nvs_get_str(handle, NVS_KEY_JSON, buf, &required_size) == ESP_OK) {
+    if (nvs_get_str(handle, NVS_KEY_JSON_OLD, buf, &required_size) == ESP_OK) {
         ok = apply_rules_from_json(buf, err_msg, sizeof(err_msg));
     }
     free(buf);
@@ -2041,13 +2486,15 @@ static bool load_rules_from_nvs(void) {
 }
 
 static esp_err_t save_config_handler(httpd_req_t *req) {
-    if (req->content_len == 0 || req->content_len > 16384) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid payload size (max 16KB)");
+    if (req->content_len == 0 || req->content_len > MAX_NVS_PAYLOAD) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_send(req, "Invalid payload size (max 12KB)", HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
     char *buf = (char *)calloc(1, req->content_len + 1);
     if (!buf) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_send(req, "Out of memory", HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
 
@@ -2085,16 +2532,32 @@ static esp_err_t save_config_handler(httpd_req_t *req) {
     char *clean_json = cJSON_PrintUnformatted(clean_arr);
     cJSON_Delete(clean_arr);
 
-    if (clean_json) {
-        esp_err_t nvs_err = save_rules_json_to_nvs(clean_json);
-        free(clean_json);
-        if (nvs_err == ESP_OK) {
-            ESP_LOGI(TAG, "Saved %u KeyScript rule(s) to NVS Flash!", s_rules_count);
-        } else {
-            ESP_LOGW(TAG, "Rules active in RAM, NVS write failed: %s", esp_err_to_name(nvs_err));
-        }
+    if (!clean_json) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_send(req, "Failed to serialize JSON", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
     }
 
+    size_t clean_len = strlen(clean_json);
+    if (clean_len > MAX_NVS_PAYLOAD) {
+        free(clean_json);
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_send(req, "Serialized rules exceed 12KB NVS limit", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    esp_err_t nvs_err = save_rules_json_to_nvs(clean_json);
+    free(clean_json);
+    if (nvs_err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS blob write failed: %s", esp_err_to_name(nvs_err));
+        char nvs_msg[96];
+        snprintf(nvs_msg, sizeof(nvs_msg), "Active in RAM, but NVS save failed: %s", esp_err_to_name(nvs_err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_send(req, nvs_msg, HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "Saved %u KeyScript rule(s) (%u bytes) to NVS Blob!", s_rules_count, (unsigned)clean_len);
     httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
@@ -2110,6 +2573,23 @@ static esp_err_t get_config_handler(httpd_req_t *req) {
         cJSON_AddStringToObject(item, "script", s_script_rules[i].script);
         cJSON_AddItemToArray(root, item);
     }
+
+    char *json_str = cJSON_PrintUnformatted(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json_str, strlen(json_str));
+    free(json_str);
+    cJSON_Delete(root);
+    return ESP_OK;
+}
+
+static esp_err_t get_status_handler(httpd_req_t *req) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ble_connected", s_ble_connected);
+    cJSON_AddNumberToObject(root, "rules_count", s_rules_count);
+    cJSON_AddNumberToObject(root, "max_rules", MAX_SCRIPT_RULES);
+    cJSON_AddNumberToObject(root, "max_nvs_bytes", MAX_NVS_PAYLOAD);
+    cJSON_AddNumberToObject(root, "free_heap", (double)esp_get_free_heap_size());
+    cJSON_AddStringToObject(root, "ip", s_local_ip);
 
     char *json_str = cJSON_PrintUnformatted(root);
     httpd_resp_set_type(req, "application/json");
