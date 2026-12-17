@@ -1,0 +1,36 @@
+# ESP-IDF Build & Managed Components
+**/build/
+**/managed_components/
+**/dependencies.lock
+
+# ESP-IDF Generated Config (เก็บขึ้น Git เฉพาะ sdkconfig.defaults)
+**/sdkconfig
+!**/sdkconfig.defaults
+**/sdkconfig.old
+**/sdkconfig.rename
+
+# Secrets & Credentials
+**/wifi_secrets.h
+**/*_secrets.h
+.env
+
+# IDE, Editor & Language Server Cache
+**/.vscode/
+**/.idea/
+**/.settings/
+**/.clangd
+**/.cache/
+
+# Python & Virtual Environments
+**/__pycache__/
+**/*.pyc
+.venv/
+venv/
+
+# Logs & Temporary Files
+**/*.log
+**/*.tmp
+
+# Local Bundle & Updater Helper Scripts
+_bundle_*.txt
+_apply_update.py
