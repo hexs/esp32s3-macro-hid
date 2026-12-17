@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32-S3 KeyScript Studio (104-Key ANSI)</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="title-wrap">
+      <h2>⌨️ ESP32-S3 KeyScript Studio — Full-Size ANSI (104 Keys)</h2>
+      <p>คลิกขวาที่ปุ่มเลือก <b>Set Script</b> | ดับเบิลคลิกปุ่มเพื่อแก้ไขด่วน | รองรับ Import/Export โปรไฟล์และ Live Key Tester</p>
+    </div>
+    <div class="toolbar">
+      <button id="btnLiveTester" class="btn-tester" onclick="toggleLiveTester()">🧪 Live Tester: OFF</button>
+      <button onclick="exportProfileJSON()">📤 Export .json</button>
+      <button onclick="triggerImportJSON()">📥 Import .json</button>
+      <input type="file" id="importFileInput" accept=".json,application/json" style="display:none;" onchange="handleImportFile(event)">
+      <button onclick="loadFromESP(false)">🔄 โหลดค่า</button>
+      <button class="btn-danger" onclick="clearAllRules()">🗑️ ล้างทั้งหมด</button>
+      <button class="btn-primary" onclick="saveAllToESP()">💾 บันทึกลงบอร์ด (Save to Flash)</button>
+    </div>
+  </div>
+
+  <div class="status-strip">
+    <div class="strip-left">
+      <span class="pill" id="blePill"><span class="dot"></span><span id="bleText">BLE: กำลังเช็ค...</span></span>
+      <span class="pill" id="ramPill">RAM: -- KB</span>
+      <span class="pill" id="ruleCountBadge">ปุ่มที่มีสคริปต์: 0 / 24</span>
+      <span class="pill dirty" id="dirtyBadge" style="display:none;">⚠️ มีการแก้ไขที่ยังไม่บันทึกลงบอร์ด</span>
+    </div>
+    <div class="strip-right">
+      <div class="meter-wrap" title="ขนาด JSON ที่จะบันทึกลงหน่วยความจำถาวร NVS Flash (สูงสุด 12,288 bytes)">
+        <span style="color:var(--muted);">NVS Payload:</span>
+        <div class="meter-bar"><div class="meter-fill" id="nvsMeterFill"></div></div>
+        <span id="nvsMeterText" style="font-family:Consolas,monospace;">0 / 12288 B</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="bannerBox" class="banner"></div>
+
+  <div id="testerBar" class="tester-bar">
+    <div class="tester-readout" id="testerReadout">
+      🟢 <b>โหมดทดสอบปุ่มทำงานอยู่:</b> ลองกดปุ่มบนคีย์บอร์ดของคุณเพื่อเช็คชื่อปุ่มและรหัส HID บนผังด้านล่างได้เลย
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button id="btnEditLastTested" onclick="editLastTestedKey()" disabled>📝 Set Script ปุ่มที่เพิ่งกด</button>
+      <button onclick="toggleLiveTester()">ปิดโหมดทดสอบ</button>
+    </div>
+  </div>
+
+  <div class="kb-scroll">
+    <div class="kb-case">
+      <div class="kb-zone" id="zoneMain"></div>
+      <div class="kb-zone" id="zoneNav"></div>
+      <div class="kb-zone" id="zoneNumpad">
+        <div class="numpad-leds">
+          <div class="led-item"><span class="led-dot"></span><span>ANSI</span></div>
+          <div class="led-item"><span class="led-dot"></span><span>BLE</span></div>
+          <div class="led-item"><span class="led-dot"></span><span>VM</span></div>
+        </div>
+        <div class="numpad-grid" id="gridNumpad"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="inspect-bar">
+    <div class="inspect-info" id="inspectText">
+      คลิกซ้ายเลือกปุ่มเพื่อดูสถานะ หรือ <b>คลิกขวาที่ปุ่ม -&gt; Set Script</b> เพื่อเขียนสคริปต์ควบคุม
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button id="btnQuickEdit" onclick="openEditorForSelected()" disabled>📝 Set Script ปุ่มที่เลือก</button>
+    </div>
+  </div>
+
+  <!-- Summary Table of Scripted Keys -->
+  <div class="summary-panel">
+    <div class="summary-hdr">
+      <h3>📋 ตารางสรุปปุ่มที่ตั้งค่า KeyScript ไว้ (<span id="summaryCount">0</span> ปุ่ม)</h3>
+      <input type="text" id="searchFilter" placeholder="🔍 ค้นหาชื่อปุ่ม หรือคำสั่งในสคริปต์..." style="width:280px;" oninput="renderSummaryTable()">
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:140px;">ปุ่ม (Key)</th>
+            <th style="width:240px;">อีเวนต์ &amp; โหมดการทำงาน</th>
+            <th>สคริปต์ (KeyScript Preview)</th>
+            <th style="width:90px;">ขนาด</th>
+            <th style="width:175px;">จัดการด่วน</th>
+          </tr>
+        </thead>
+        <tbody id="summaryTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Right-Click Context Menu -->
+<div id="ctxMenu" class="ctx-menu">
+  <div class="ctx-hdr" id="ctxHeader">Key: A (0x04)</div>
+  <div class="ctx-item" onclick="ctxAction('edit')"><span>📝 Set Script...</span><span style="color:#8b949e;font-size:0.75rem;">DblClick</span></div>
+  <div class="ctx-item" onclick="ctxAction('copy')"><span>📋 Copy Script</span></div>
+  <div class="ctx-item" id="ctxPasteItem" onclick="ctxAction('paste')"><span>📥 Paste Script</span></div>
+  <div class="ctx-item danger" id="ctxResetItem" onclick="ctxAction('reset')"><span>🔄 Reset to Default</span></div>
+</div>
+
+<!-- Script Editor Modal -->
+<div id="editorModal" class="modal-backdrop">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h3 id="modalTitle">แก้ไขสคริปต์ปุ่ม A (0x04)</h3>
+      <button onclick="closeModal()" style="padding:4px 10px;">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="tpl-bar">
+        <span>เทมเพลตด่วน:</span>
+        <button onclick="applyTemplate('default')">ค่าเริ่มต้น (Default)</button>
+        <button onclick="applyTemplate('socd')">สลับปุ่มตรงข้าม (A↔D / W↔S)</button>
+        <select id="pairKeySelect" title="ปุ่มคู่ตรงข้ามสำหรับเทมเพลต"></select>
+        <button onclick="applyTemplate('turbo')">รัวปุ่มขณะกดค้าง (Turbo)</button>
+        <button onclick="applyTemplate('combo')">คีย์ลัด (Ctrl+C)</button>
+      </div>
+      <div class="tpl-bar">
+        <span>แทรกชื่อปุ่ม:</span>
+        <select id="insertKeySelect"></select>
+        <button onclick="insertSelectedKeyName()">＋ แทรกชื่อปุ่มที่เคอร์เซอร์</button>
+      </div>
+
+      <div class="editor-wrap">
+        <div class="line-nums" id="lineNums">1</div>
+        <textarea id="scriptEditor" spellcheck="false"></textarea>
+      </div>
+
+      <div id="diagBar" class="diag-bar valid">
+        <span id="diagMsg">พร้อมตรวจสอบไวยากรณ์</span>
+        <span id="byteCount">0 / 511 bytes</span>
+      </div>
+
+      <div class="cheat">
+        <b>ไวยากรณ์ KeyScript:</b> อีเวนต์หลัก <code>on_press:</code> (ขอบขาลง), <code>on_release:</code> (ขอบขาขึ้น), <code>on_hold:</code> (กดค้างซ้ำทุก 20ms) |
+        เงื่อนไข <code>if is_virt_down(D):</code> (ปุ่มที่ส่งออกค้างอยู่), <code>if is_phys_down(D):</code> (นิ้วกดปุ่มจริงค้างอยู่), <code>elif ...:</code>, <code>else:</code> (รองรับ <code>not</code>) |
+        คำสั่ง <code>press KEY</code>, <code>release KEY</code>, <code>tap KEY [ms]</code>, <code>delay MS</code>, <code>pass</code>
+      </div>
+    </div>
+    <div class="modal-ftr">
+      <button class="btn-danger" onclick="resetCurrentModalKey()">🗑️ Reset ปุ่มนี้เป็นค่าเริ่มต้น</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button onclick="closeModal()">ยกเลิก</button>
+        <button onclick="applyModalScript(false)">✔️ นำไปใช้บนเว็บก่อน</button>
+        <button class="btn-primary" onclick="applyModalScript(true)">💾 นำไปใช้ &amp; บันทึกลงบอร์ดทันที</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
