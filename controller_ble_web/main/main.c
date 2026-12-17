@@ -1836,17 +1836,18 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
         return false;
     }
 
-    key_script_rule_t *staging = (key_script_rule_t *)calloc(MAX_SCRIPT_RULES, sizeof(key_script_rule_t));
+    // 2-Pass Compilation: ใช้ Heap เพียง ~3.2 KB แทน ~54 KB เพื่อป้องกัน OOM บน ESP32-S3
+    key_script_rule_t *tmp_rule = (key_script_rule_t *)calloc(1, sizeof(key_script_rule_t));
     vm_symtab_t *staging_sym = (vm_symtab_t *)calloc(1, sizeof(vm_symtab_t));
-    if (!staging || !staging_sym) {
-        free(staging);
+    if (!tmp_rule || !staging_sym) {
+        free(tmp_rule);
         free(staging_sym);
         cJSON_Delete(root);
         if (err_buf) snprintf(err_buf, err_sz, "Out of memory during compilation");
         return false;
     }
 
-    uint8_t valid_count = 0;
+    // Pass 1: ตรวจสอบไวยากรณ์และขอบเขตข้อมูลทั้งหมดก่อนเขียนทับของเดิม
     for (int i = 0; i < arr_size; i++) {
         cJSON *item = cJSON_GetArrayItem(root, i);
         cJSON *j_key = cJSON_GetObjectItem(item, "key");
@@ -1862,7 +1863,7 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
         uint8_t kcode = 0;
         if (!resolve_key_name(key_token, &kcode)) {
             if (err_buf) snprintf(err_buf, err_sz, "Unknown trigger key '%s'", key_token);
-            free(staging);
+            free(tmp_rule);
             free(staging_sym);
             cJSON_Delete(root);
             return false;
@@ -1870,15 +1871,57 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
 
         if (strlen(j_scr->valuestring) >= MAX_SCRIPT_TEXT_LEN) {
             if (err_buf) snprintf(err_buf, err_sz, "[Key %s] Script exceeds %d bytes", get_key_display_name(kcode), MAX_SCRIPT_TEXT_LEN - 1);
-            free(staging);
+            free(tmp_rule);
             free(staging_sym);
             cJSON_Delete(root);
             return false;
         }
 
+        memset(tmp_rule, 0, sizeof(*tmp_rule));
+        tmp_rule->trigger_key = kcode;
+        char comp_err[128] = {0};
+        if (!compile_keyscript(j_scr->valuestring, tmp_rule, staging_sym, comp_err, sizeof(comp_err))) {
+            if (err_buf) snprintf(err_buf, err_sz, "[Key %s] %s", get_key_display_name(kcode), comp_err);
+            free(tmp_rule);
+            free(staging_sym);
+            cJSON_Delete(root);
+            return false;
+        }
+    }
+
+    free(tmp_rule);
+    free(staging_sym);
+
+    // Pass 2: ผ่านการตรวจสอบทั้งหมดแล้ว -> หยุด VM ชั่วคราวแล้วคอมไพล์ลง s_script_rules โดยตรง
+    stop_all_vm_slots();
+    portENTER_CRITICAL(&s_state_mux);
+    s_rules_count = 0;
+    memset(s_virt_bitmap, 0, sizeof(s_virt_bitmap));
+    portEXIT_CRITICAL(&s_state_mux);
+
+    memset(s_script_rules, 0, sizeof(s_script_rules));
+    memset(&s_symtab, 0, sizeof(s_symtab));
+    memset(s_vm_vars, 0, sizeof(s_vm_vars));
+
+    uint8_t valid_count = 0;
+    for (int i = 0; i < arr_size; i++) {
+        cJSON *item = cJSON_GetArrayItem(root, i);
+        cJSON *j_key = cJSON_GetObjectItem(item, "key");
+        cJSON *j_trg = cJSON_GetObjectItem(item, "trigger");
+        cJSON *j_scr = cJSON_GetObjectItem(item, "script");
+
+        const char *key_token = cJSON_IsString(j_key) ? j_key->valuestring :
+                                (cJSON_IsString(j_trg) ? j_trg->valuestring : NULL);
+        if (!key_token || !cJSON_IsString(j_scr)) {
+            continue;
+        }
+
+        uint8_t kcode = 0;
+        resolve_key_name(key_token, &kcode);
+
         int target_slot = -1;
         for (uint8_t ex = 0; ex < valid_count; ex++) {
-            if (staging[ex].trigger_key == kcode) {
+            if (s_script_rules[ex].trigger_key == kcode) {
                 target_slot = (int)ex;
                 break;
             }
@@ -1887,29 +1930,16 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
             target_slot = (int)valid_count++;
         }
 
-        key_script_rule_t *rule = &staging[target_slot];
+        key_script_rule_t *rule = &s_script_rules[target_slot];
         memset(rule, 0, sizeof(*rule));
         rule->trigger_key = kcode;
         rule->active = true;
         snprintf(rule->script, sizeof(rule->script), "%s", j_scr->valuestring);
-
-        char comp_err[128] = {0};
-        if (!compile_keyscript(rule->script, rule, staging_sym, comp_err, sizeof(comp_err))) {
-            if (err_buf) snprintf(err_buf, err_sz, "[Key %s] %s", get_key_display_name(kcode), comp_err);
-            free(staging);
-            free(staging_sym);
-            cJSON_Delete(root);
-            return false;
-        }
+        compile_keyscript(rule->script, rule, &s_symtab, NULL, 0);
     }
 
-    stop_all_vm_slots();
     portENTER_CRITICAL(&s_state_mux);
-    memcpy(s_script_rules, staging, sizeof(s_script_rules));
-    memcpy(&s_symtab, staging_sym, sizeof(vm_symtab_t));
-    memset(s_vm_vars, 0, sizeof(s_vm_vars));
     s_rules_count = valid_count;
-    memset(s_virt_bitmap, 0, sizeof(s_virt_bitmap));
     portEXIT_CRITICAL(&s_state_mux);
 
     // รันบล็อกประกาศค่าเริ่มต้นตัวแปรด้านบนสุด (เช่น i = 0) ของทุกสคริปต์ 1 ครั้ง
@@ -1922,8 +1952,6 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
     sync_virtual_keyboard_ble(true);
     sync_virtual_mouse_ble(0, 0, 0, true);
 
-    free(staging);
-    free(staging_sym);
     cJSON_Delete(root);
     return true;
 }
