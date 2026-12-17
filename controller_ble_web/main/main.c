@@ -40,11 +40,20 @@
 #define BLE_DEVICE_NAME "ESP32S3_Macro_HID"
 
 // =========================================================================
-// 1. โครงสร้างข้อมูล KeyScript VM & Bitmap State-Tracking Engine
+// 1. โครงสร้างข้อมูล KeyScript VM & Cross-Device Bitmap Engine (Keyboard + Mouse)
 // =========================================================================
-#define MAX_SCRIPT_RULES     24
+#define MAX_SCRIPT_RULES     32
 #define MAX_SCRIPT_TEXT_LEN  512
 #define MAX_VM_OPS           48
+
+// รหัสจำลองสำหรับเมาส์ใน 256-bit Bitmap (Byte 30: 0xF0..0xF6 ไม่ชนกับ Keyboard 0x04..0xE7)
+#define VKEY_MOUSE_LEFT      0xF0
+#define VKEY_MOUSE_RIGHT     0xF1
+#define VKEY_MOUSE_MIDDLE    0xF2
+#define VKEY_MOUSE_BACK      0xF3
+#define VKEY_MOUSE_FORWARD   0xF4
+#define VKEY_WHEEL_UP        0xF5
+#define VKEY_WHEEL_DOWN      0xF6
 
 typedef enum {
     OP_NOP = 0,
@@ -55,7 +64,9 @@ typedef enum {
     OP_JNZ_PHYS = 5,
     OP_JZ_VIRT = 6,
     OP_JNZ_VIRT = 7,
-    OP_JMP = 8
+    OP_JMP = 8,
+    OP_MOUSE_MOVE = 9,   // arg8 = (uint8_t)(int8_t)dx, arg16 = (uint16_t)(uint8_t)(int8_t)dy
+    OP_MOUSE_WHEEL = 10  // arg8 = (uint8_t)(int8_t)wheel_delta
 } vm_opcode_t;
 
 typedef struct {
@@ -82,7 +93,7 @@ typedef struct {
 static key_script_rule_t s_script_rules[MAX_SCRIPT_RULES];
 static uint8_t s_rules_count = 0;
 
-// 256-bit Bitmap สำหรับจำสถานะปุ่มจริง (Physical USB) และปุ่มจำลอง (Virtual BLE)
+// 256-bit Bitmap สำหรับจำสถานะปุ่มจริง (Physical USB) และปุ่มจำลอง (Virtual BLE) ทั้งคีย์บอร์ดและเมาส์
 static uint8_t s_phys_bitmap[32] = {0};
 static uint8_t s_virt_bitmap[32] = {0};
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -99,12 +110,18 @@ static inline void bitmap_set(uint8_t *bm, uint8_t code, bool val) {
     }
 }
 
+static inline int8_t clamp_int8(int16_t val) {
+    if (val > 127) return 127;
+    if (val < -127) return -127;
+    return (int8_t)val;
+}
+
 typedef struct {
     uint8_t code;
     const char *name;
 } key_name_entry_t;
 
-// ตาราง 104-Key ANSI มาตรฐาน + ชื่อเรียกย่อ (Aliases)
+// ตาราง 104-Key ANSI + 7 Mouse Inputs + ชื่อเรียกย่อ (Aliases)
 static const key_name_entry_t s_key_name_table[] = {
     // Function Row (R0)
     {0x29, "Esc"},
@@ -145,13 +162,28 @@ static const key_name_entry_t s_key_name_table[] = {
     {0xE6, "RAlt"}, {0xE7, "RWin"}, {0x65, "Menu"}, {0xE4, "RCtrl"},
     {0x50, "Left"}, {0x51, "Down"}, {0x4F, "Right"},
     {0x62, "KP_0"}, {0x63, "KP_Dot"},
-    // Friendly Aliases
+    // Mouse Buttons & Scroll Wheel (Canonical Names)
+    {VKEY_MOUSE_LEFT,    "M_Left"},
+    {VKEY_MOUSE_RIGHT,   "M_Right"},
+    {VKEY_MOUSE_MIDDLE,  "M_Middle"},
+    {VKEY_MOUSE_BACK,    "M_Back"},
+    {VKEY_MOUSE_FORWARD, "M_Forward"},
+    {VKEY_WHEEL_UP,      "WheelUp"},
+    {VKEY_WHEEL_DOWN,    "WheelDown"},
+    // Friendly Aliases (Keyboard + Mouse)
     {0xE0, "L-Ctrl"}, {0xE4, "R-Ctrl"}, {0xE0, "Ctrl"},
     {0xE1, "L-Shift"}, {0xE5, "R-Shift"}, {0xE1, "Shift"},
     {0xE2, "L-Alt"}, {0xE6, "R-Alt"}, {0xE2, "Alt"},
     {0xE3, "L-GUI"}, {0xE7, "R-GUI"}, {0xE3, "Win"},
     {0x39, "Caps"}, {0x2A, "Bksp"}, {0x28, "Return"},
-    {0x2C, "Spacebar"}, {0x4C, "Delete"}, {0x49, "Insert"}
+    {0x2C, "Spacebar"}, {0x4C, "Delete"}, {0x49, "Insert"},
+    {VKEY_MOUSE_LEFT,    "LMB"},    {VKEY_MOUSE_LEFT,    "Mouse1"},
+    {VKEY_MOUSE_RIGHT,   "RMB"},    {VKEY_MOUSE_RIGHT,   "Mouse2"},
+    {VKEY_MOUSE_MIDDLE,  "MMB"},    {VKEY_MOUSE_MIDDLE,  "Mouse3"},
+    {VKEY_MOUSE_BACK,    "MB4"},    {VKEY_MOUSE_BACK,    "Mouse4"},
+    {VKEY_MOUSE_FORWARD, "MB5"},    {VKEY_MOUSE_FORWARD, "Mouse5"},
+    {VKEY_WHEEL_UP,      "ScrollUp"},   {VKEY_WHEEL_UP,   "MWU"},
+    {VKEY_WHEEL_DOWN,    "ScrollDown"}, {VKEY_WHEEL_DOWN, "MWD"}
 };
 
 static bool resolve_key_name(const char *token, uint8_t *out_code) {
@@ -279,6 +311,16 @@ static bool parse_condition_expr(char *cond, uint8_t *out_op, uint8_t *out_kcode
     }
     if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid condition '%s'", line_no, cond);
     return false;
+}
+
+static bool parse_strict_int(const char *str, int min_v, int max_v, int *out_val) {
+    if (!str || !str[0]) return false;
+    char *endp = NULL;
+    long v = strtol(str, &endp, 10);
+    if (!endp || *endp != '\0') return false;
+    if (v < min_v || v > max_v) return false;
+    *out_val = (int)v;
+    return true;
 }
 
 static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *err_buf, size_t err_sz) {
@@ -419,55 +461,113 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
 
         char cmd[24] = {0};
         char arg1[32] = {0};
-        int arg2 = 15;
-        int n = sscanf(s, "%23s %31s %d", cmd, arg1, &arg2);
-        if (n >= 2 && strcasecmp(cmd, "press") == 0) {
+        char arg2[32] = {0};
+        char extra[8] = {0};
+        int n = sscanf(s, "%23s %31s %31s %7s", cmd, arg1, arg2, extra);
+
+        if (n == 2 && strcasecmp(cmd, "press") == 0) {
             uint8_t kcode = 0;
             if (!resolve_key_name(arg1, &kcode)) {
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, arg1);
                 return false;
             }
-            if (cur_prog->len >= MAX_VM_OPS) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
-                return false;
+            if (kcode == VKEY_WHEEL_UP || kcode == VKEY_WHEEL_DOWN) {
+                if (cur_prog->len >= MAX_VM_OPS) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                    return false;
+                }
+                int8_t w = (kcode == VKEY_WHEEL_UP) ? 1 : -1;
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)w, 0};
+            } else {
+                if (cur_prog->len >= MAX_VM_OPS) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                    return false;
+                }
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0};
             }
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0};
-        } else if (n >= 2 && strcasecmp(cmd, "release") == 0) {
+        } else if (n == 2 && strcasecmp(cmd, "release") == 0) {
             uint8_t kcode = 0;
             if (!resolve_key_name(arg1, &kcode)) {
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, arg1);
                 return false;
             }
-            if (cur_prog->len >= MAX_VM_OPS) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
-                return false;
+            if (kcode == VKEY_WHEEL_UP || kcode == VKEY_WHEEL_DOWN) {
+                if (cur_prog->len < MAX_VM_OPS) {
+                    cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_NOP, 0, 0};
+                }
+            } else {
+                if (cur_prog->len >= MAX_VM_OPS) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                    return false;
+                }
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0};
             }
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0};
-        } else if (n >= 2 && strcasecmp(cmd, "tap") == 0) {
+        } else if ((n == 2 || n == 3) && strcasecmp(cmd, "tap") == 0) {
             uint8_t kcode = 0;
             if (!resolve_key_name(arg1, &kcode)) {
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, arg1);
                 return false;
             }
-            uint16_t ms = (n >= 3 && arg2 > 0) ? (uint16_t)arg2 : 15;
-            if (cur_prog->len + 3 > MAX_VM_OPS) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+            int ms_val = 15;
+            if (n == 3 && !parse_strict_int(arg2, 1, 10000, &ms_val)) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid tap duration '%s'", line_no, arg2);
                 return false;
             }
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0};
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, ms};
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0};
-            cur_prog->has_delay = true;
-        } else if (n >= 2 && (strcasecmp(cmd, "delay") == 0 || strcasecmp(cmd, "wait") == 0 || strcasecmp(cmd, "sleep") == 0)) {
-            int ms = atoi(arg1);
-            if (ms < 0) ms = 0;
-            if (ms > 10000) ms = 10000;
+            if (kcode == VKEY_WHEEL_UP || kcode == VKEY_WHEEL_DOWN) {
+                if (cur_prog->len >= MAX_VM_OPS) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                    return false;
+                }
+                int8_t w = (kcode == VKEY_WHEEL_UP) ? 1 : -1;
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)w, 0};
+            } else {
+                if (cur_prog->len + 3 > MAX_VM_OPS) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                    return false;
+                }
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, (uint16_t)ms_val};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0};
+                cur_prog->has_delay = true;
+            }
+        } else if (n == 2 && (strcasecmp(cmd, "delay") == 0 || strcasecmp(cmd, "wait") == 0 || strcasecmp(cmd, "sleep") == 0)) {
+            int ms = 0;
+            if (!parse_strict_int(arg1, 0, 10000, &ms)) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Delay must be 0..10000 ms", line_no);
+                return false;
+            }
             if (cur_prog->len >= MAX_VM_OPS) {
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
                 return false;
             }
             cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, (uint16_t)ms};
             cur_prog->has_delay = true;
+        } else if (n == 3 && strcasecmp(cmd, "mouse_move") == 0) {
+            int dx = 0, dy = 0;
+            if (!parse_strict_int(arg1, -127, 127, &dx) || !parse_strict_int(arg2, -127, 127, &dy)) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: mouse_move dx dy must be in -127..127", line_no);
+                return false;
+            }
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
+            cur_prog->ops[cur_prog->len++] = (vm_op_t){
+                OP_MOUSE_MOVE,
+                (uint8_t)(int8_t)dx,
+                (uint16_t)(uint8_t)(int8_t)dy
+            };
+        } else if (n == 2 && strcasecmp(cmd, "mouse_wheel") == 0) {
+            int w = 0;
+            if (!parse_strict_int(arg1, -127, 127, &w)) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: mouse_wheel delta must be in -127..127", line_no);
+                return false;
+            }
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
+            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)(int8_t)w, 0};
         } else {
             if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown command '%s'", line_no, s);
             return false;
@@ -563,7 +663,20 @@ static void send_keyboard_report(uint8_t modifiers, const uint8_t *keys) {
     esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_KEYBOARD, report, sizeof(report));
 }
 
-// สังเคราะห์ HID Report 8 ไบต์จาก s_virt_bitmap แล้วส่งออก BLE ทันทีเมื่อมีการเปลี่ยนแปลง
+static void send_mouse_report_ble(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+    if (!s_ble_connected || !s_ble_hid_dev) {
+        return;
+    }
+    uint8_t report[4] = {
+        (uint8_t)(buttons & 0x1F),
+        (uint8_t)dx,
+        (uint8_t)dy,
+        (uint8_t)wheel
+    };
+    esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_MOUSE, report, sizeof(report));
+}
+
+// สังเคราะห์ Keyboard HID Report 8 ไบต์จาก s_virt_bitmap แล้วส่งออก BLE
 static void sync_virtual_keyboard_ble(bool force_send) {
     static uint8_t last_mod = 0;
     static uint8_t last_keys[6] = {0};
@@ -590,12 +703,38 @@ static void sync_virtual_keyboard_ble(bool force_send) {
     }
 }
 
+// สังเคราะห์ Mouse HID Report 4 ไบต์ โดยรวมสถานะปุ่มจาก s_virt_bitmap (0xF0..0xF4) เข้ากับการเคลื่อนที่จริง/จำลอง
+static void sync_virtual_mouse_ble(int16_t dx, int16_t dy, int8_t wheel, bool force_send) {
+    static uint8_t last_buttons = 0;
+    static bool first_run = true;
+
+    uint8_t buttons = 0;
+    portENTER_CRITICAL(&s_state_mux);
+    buttons = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
+    portEXIT_CRITICAL(&s_state_mux);
+
+    if (force_send || first_run || buttons != last_buttons || dx != 0 || dy != 0 || wheel != 0) {
+        send_mouse_report_ble(buttons, clamp_int8(dx), clamp_int8(dy), wheel);
+        last_buttons = buttons;
+        first_run = false;
+    }
+}
+
 static void reset_keyboard_states(void) {
     portENTER_CRITICAL(&s_state_mux);
-    memset(s_phys_bitmap, 0, sizeof(s_phys_bitmap));
-    memset(s_virt_bitmap, 0, sizeof(s_virt_bitmap));
+    // ล้างเฉพาะช่วง Keyboard (Bytes 0..29) ไม่รบกวนปุ่มเมาส์ใน Byte 30
+    memset(s_phys_bitmap, 0, 30);
+    memset(s_virt_bitmap, 0, 30);
     portEXIT_CRITICAL(&s_state_mux);
     sync_virtual_keyboard_ble(true);
+}
+
+static void reset_mouse_states(void) {
+    portENTER_CRITICAL(&s_state_mux);
+    s_phys_bitmap[VKEY_MOUSE_LEFT >> 3] = 0;
+    s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] = 0;
+    portEXIT_CRITICAL(&s_state_mux);
+    sync_virtual_mouse_ble(0, 0, 0, true);
 }
 
 typedef struct {
@@ -604,7 +743,7 @@ typedef struct {
 
 static QueueHandle_t s_vm_queue = NULL;
 
-// รัน Bytecode ของ KeyScript (รองรับทั้งโหมด Inline ระดับไมโครวินาที และโหมด Worker เมื่อมี delay)
+// รัน Bytecode ของ KeyScript (รองรับสั่งกดข้ามอุปกรณ์ Keyboard <-> Mouse ได้ไร้รอยต่อ)
 static void execute_vm_prog(const vm_prog_t *prog, bool allow_sleep) {
     uint8_t pc = 0;
     uint16_t guard = 0;
@@ -624,7 +763,11 @@ static void execute_vm_prog(const vm_prog_t *prog, bool allow_sleep) {
             }
             portEXIT_CRITICAL(&s_state_mux);
             if (changed) {
-                sync_virtual_keyboard_ble(true);
+                if (ins.arg8 >= VKEY_MOUSE_LEFT && ins.arg8 <= VKEY_MOUSE_FORWARD) {
+                    sync_virtual_mouse_ble(0, 0, 0, true);
+                } else {
+                    sync_virtual_keyboard_ble(true);
+                }
             }
             pc++;
             break;
@@ -638,7 +781,11 @@ static void execute_vm_prog(const vm_prog_t *prog, bool allow_sleep) {
             }
             portEXIT_CRITICAL(&s_state_mux);
             if (changed) {
-                sync_virtual_keyboard_ble(true);
+                if (ins.arg8 >= VKEY_MOUSE_LEFT && ins.arg8 <= VKEY_MOUSE_FORWARD) {
+                    sync_virtual_mouse_ble(0, 0, 0, true);
+                } else {
+                    sync_virtual_keyboard_ble(true);
+                }
             }
             pc++;
             break;
@@ -684,6 +831,19 @@ static void execute_vm_prog(const vm_prog_t *prog, bool allow_sleep) {
         case OP_JMP:
             pc = (uint8_t)ins.arg16;
             break;
+        case OP_MOUSE_MOVE: {
+            int8_t dx = (int8_t)ins.arg8;
+            int8_t dy = (int8_t)(uint8_t)ins.arg16;
+            sync_virtual_mouse_ble(dx, dy, 0, true);
+            pc++;
+            break;
+        }
+        case OP_MOUSE_WHEEL: {
+            int8_t w = (int8_t)ins.arg8;
+            sync_virtual_mouse_ble(0, 0, w, true);
+            pc++;
+            break;
+        }
         default:
             pc = prog->len;
             break;
@@ -716,6 +876,7 @@ static void script_worker_task(void *arg) {
         for (uint8_t r = 0; r < s_rules_count; r++) {
             if (s_script_rules[r].active && s_script_rules[r].on_hold.len > 0) {
                 uint8_t trig = s_script_rules[r].trigger_key;
+                if (trig == VKEY_WHEEL_UP || trig == VKEY_WHEEL_DOWN) continue;
                 bool held = false;
                 portENTER_CRITICAL(&s_state_mux);
                 held = bitmap_get(s_phys_bitmap, trig);
@@ -738,21 +899,22 @@ static int find_script_rule_index(uint8_t keycode) {
 }
 
 // =========================================================================
-// 3. ระบบวิเคราะห์การกดปุ่มแบบ Bitmap Diff + KeyScript Engine
+// 3. ระบบวิเคราะห์การกดปุ่ม Keyboard & Mouse แบบ Bitmap Diff + KeyScript Engine
 // =========================================================================
 static void process_keyboard_input(uint8_t modifiers, const uint8_t *keys) {
-    uint8_t new_phys[32] = {0};
-    new_phys[0xE0 >> 3] = modifiers;
+    uint8_t new_kb_phys[30] = {0};
+    new_kb_phys[0xE0 >> 3] = modifiers;
     for (int i = 0; i < 6; i++) {
-        if (keys[i] >= 0x04) {
-            bitmap_set(new_phys, keys[i], true);
+        if (keys[i] >= 0x04 && keys[i] <= 0xE7) {
+            bitmap_set(new_kb_phys, keys[i], true);
         }
     }
 
-    uint8_t prev_phys[32];
+    uint8_t prev_kb_phys[30];
     portENTER_CRITICAL(&s_state_mux);
-    memcpy(prev_phys, s_phys_bitmap, 32);
-    memcpy(s_phys_bitmap, new_phys, 32);
+    memcpy(prev_kb_phys, s_phys_bitmap, 30);
+    // อัปเดตเฉพาะ Bytes 0..29 ของคีย์บอร์ด เพื่อไม่ให้เขียนทับสถานะปุ่มเมาส์ใน Byte 30!
+    memcpy(s_phys_bitmap, new_kb_phys, 30);
     portEXIT_CRITICAL(&s_state_mux);
 
     bool unscripted_changed = false;
@@ -760,8 +922,8 @@ static void process_keyboard_input(uint8_t modifiers, const uint8_t *keys) {
     // 3.1 ประมวลผลขอบขาขึ้น (Release Events) ก่อนเสมอ
     for (int code = 0x04; code <= 0xE7; code++) {
         if (code > 0x65 && code < 0xE0) continue;
-        bool was_down = bitmap_get(prev_phys, (uint8_t)code);
-        bool now_down = bitmap_get(new_phys, (uint8_t)code);
+        bool was_down = bitmap_get(prev_kb_phys, (uint8_t)code);
+        bool now_down = bitmap_get(new_kb_phys, (uint8_t)code);
         if (was_down && !now_down) {
             int r_idx = find_script_rule_index((uint8_t)code);
             if (r_idx >= 0) {
@@ -778,8 +940,8 @@ static void process_keyboard_input(uint8_t modifiers, const uint8_t *keys) {
     // 3.2 ประมวลผลขอบขาลง (Press Events)
     for (int code = 0x04; code <= 0xE7; code++) {
         if (code > 0x65 && code < 0xE0) continue;
-        bool was_down = bitmap_get(prev_phys, (uint8_t)code);
-        bool now_down = bitmap_get(new_phys, (uint8_t)code);
+        bool was_down = bitmap_get(prev_kb_phys, (uint8_t)code);
+        bool now_down = bitmap_get(new_kb_phys, (uint8_t)code);
         if (!was_down && now_down) {
             int r_idx = find_script_rule_index((uint8_t)code);
             if (r_idx >= 0) {
@@ -1035,6 +1197,7 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
     memset(s_virt_bitmap, 0, sizeof(s_virt_bitmap));
     portEXIT_CRITICAL(&s_state_mux);
     sync_virtual_keyboard_ble(true);
+    sync_virtual_mouse_ble(0, 0, 0, true);
 
     free(staging);
     cJSON_Delete(root);
@@ -1292,37 +1455,103 @@ void start_web_server(void) {
 // =========================================================================
 // 7. ฟังก์ชันฝั่ง USB Host (แยกไปรันบน Core 1 ไม่ชนกับ Wi-Fi/BLE บน Core 0)
 // =========================================================================
-static inline int8_t clamp_int8(int16_t val) {
-    if (val > 127) return 127;
-    if (val < -127) return -127;
-    return (int8_t)val;
-}
-
 static void process_mouse_report(const uint8_t *const data, const size_t length) {
     if (length < 3) return;
-    uint8_t buttons = data[0];
+
+    // รองรับทั้งเมาส์มาตรฐานและเมาส์เกมมิ่งที่มี Report ID นำหน้า (เช่น 5, 7 หรือ 8 ไบต์)
+    const uint8_t *m = data;
+    size_t mlen = length;
+    if ((length == 5 || length == 7 || length == 8) && data[0] >= 0x01 && data[0] <= 0x05 && (data[0] > 0x01 || (data[1] & 0xE0) == 0)) {
+        m = &data[1];
+        mlen = length - 1;
+    }
+
+    uint8_t buttons = (uint8_t)(m[0] & 0x1F);
     int16_t dx = 0, dy = 0;
     int8_t wheel = 0;
-    if (length == 4) {
-        dx = (int8_t)data[1];
-        dy = (int8_t)data[2];
-        wheel = (int8_t)data[3];
-    } else if (length >= 6) {
-        dx = (int16_t)(data[1] | (data[2] << 8));
-        dy = (int16_t)(data[3] | (data[4] << 8));
-        wheel = (int8_t)data[5];
-    } else {
-        dx = (int8_t)data[1];
-        dy = (int8_t)data[2];
+
+    if (mlen == 3) {
+        dx = (int8_t)m[1];
+        dy = (int8_t)m[2];
+    } else if (mlen == 4 || mlen == 5) {
+        dx = (int8_t)m[1];
+        dy = (int8_t)m[2];
+        wheel = (int8_t)m[3];
+    } else if (mlen >= 6) {
+        dx = (int16_t)((uint16_t)m[1] | ((uint16_t)m[2] << 8));
+        dy = (int16_t)((uint16_t)m[3] | ((uint16_t)m[4] << 8));
+        wheel = (int8_t)m[5];
     }
-    if (s_ble_connected && s_ble_hid_dev) {
-        uint8_t mouse_report[] = {
-            buttons,
-            (uint8_t)clamp_int8(dx),
-            (uint8_t)clamp_int8(dy),
-            (uint8_t)wheel
-        };
-        esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_MOUSE, mouse_report, sizeof(mouse_report));
+
+    uint8_t prev_buttons = 0;
+    portENTER_CRITICAL(&s_state_mux);
+    prev_buttons = (uint8_t)(s_phys_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
+    s_phys_bitmap[VKEY_MOUSE_LEFT >> 3] = buttons;
+    portEXIT_CRITICAL(&s_state_mux);
+
+    bool unscripted_btn_changed = false;
+
+    // 1. ตรวจจับขอบขาขึ้น (Release) ของปุ่มเมาส์ทั้ง 5 ปุ่ม (0xF0..0xF4)
+    for (uint8_t b = 0; b < 5; b++) {
+        uint8_t mask = (uint8_t)(1U << b);
+        if ((prev_buttons & mask) && !(buttons & mask)) {
+            uint8_t vcode = (uint8_t)(VKEY_MOUSE_LEFT + b);
+            int r_idx = find_script_rule_index(vcode);
+            if (r_idx >= 0) {
+                dispatch_vm_prog(&s_script_rules[r_idx].on_release);
+            } else {
+                portENTER_CRITICAL(&s_state_mux);
+                bitmap_set(s_virt_bitmap, vcode, false);
+                portEXIT_CRITICAL(&s_state_mux);
+                unscripted_btn_changed = true;
+            }
+        }
+    }
+
+    // 2. ตรวจจับขอบขาลง (Press) ของปุ่มเมาส์ทั้ง 5 ปุ่ม (0xF0..0xF4)
+    for (uint8_t b = 0; b < 5; b++) {
+        uint8_t mask = (uint8_t)(1U << b);
+        if (!(prev_buttons & mask) && (buttons & mask)) {
+            uint8_t vcode = (uint8_t)(VKEY_MOUSE_LEFT + b);
+            int r_idx = find_script_rule_index(vcode);
+            if (r_idx >= 0) {
+                dispatch_vm_prog(&s_script_rules[r_idx].on_press);
+            } else {
+                portENTER_CRITICAL(&s_state_mux);
+                bitmap_set(s_virt_bitmap, vcode, true);
+                portEXIT_CRITICAL(&s_state_mux);
+                unscripted_btn_changed = true;
+            }
+        }
+    }
+
+    // 3. ตรวจจับการหมุนลูกกลิ้ง WheelUp (0xF5) / WheelDown (0xF6)
+    int8_t out_wheel = wheel;
+    if (wheel > 0) {
+        int r_up = find_script_rule_index(VKEY_WHEEL_UP);
+        if (r_up >= 0) {
+            out_wheel = 0;
+            int steps = (wheel > 8) ? 8 : (int)wheel;
+            for (int s = 0; s < steps; s++) {
+                dispatch_vm_prog(&s_script_rules[r_up].on_press);
+                dispatch_vm_prog(&s_script_rules[r_up].on_release);
+            }
+        }
+    } else if (wheel < 0) {
+        int r_dn = find_script_rule_index(VKEY_WHEEL_DOWN);
+        if (r_dn >= 0) {
+            out_wheel = 0;
+            int steps = (-wheel > 8) ? 8 : (int)(-wheel);
+            for (int s = 0; s < steps; s++) {
+                dispatch_vm_prog(&s_script_rules[r_dn].on_press);
+                dispatch_vm_prog(&s_script_rules[r_dn].on_release);
+            }
+        }
+    }
+
+    // 4. ส่งการขยับเมาส์ (dx, dy) ลูกกลิ้งที่เหลือ และปุ่มเมาส์ที่ไม่ได้ผูกสคริปต์ออกทาง BLE
+    if (dx != 0 || dy != 0 || out_wheel != 0 || unscripted_btn_changed) {
+        sync_virtual_mouse_ble(dx, dy, out_wheel, false);
     }
 }
 
@@ -1364,6 +1593,8 @@ static void hid_host_interface_callback(hid_host_device_handle_t hid_device_hand
         ESP_LOGW(TAG, "USB HID Device (Proto %d) Disconnected", dev_params.proto);
         if (dev_params.proto == HID_PROTOCOL_KEYBOARD) {
             reset_keyboard_states();
+        } else if (dev_params.proto == HID_PROTOCOL_MOUSE) {
+            reset_mouse_states();
         }
         hid_host_device_close(hid_device_handle);
         break;
