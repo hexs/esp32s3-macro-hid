@@ -9,6 +9,7 @@
 #include "freertos/event_groups.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_wifi.h"
@@ -40,11 +41,17 @@
 #define BLE_DEVICE_NAME "ESP32S3_Macro_HID"
 
 // =========================================================================
-// 1. โครงสร้างข้อมูล KeyScript VM & Cross-Device Bitmap Engine (Keyboard + Mouse)
+// 1. โครงสร้างข้อมูล KeyScript VM v2 & Cross-Device Bitmap Engine (Keyboard + Mouse)
 // =========================================================================
 #define MAX_SCRIPT_RULES     32
 #define MAX_SCRIPT_TEXT_LEN  512
-#define MAX_VM_OPS           48
+#define MAX_VM_OPS           64
+#define MAX_INIT_OPS         16
+#define MAX_VM_VARS          32
+#define MAX_VAR_NAME_LEN     16
+#define MAX_PRINT_STRINGS    32
+#define MAX_PRINT_STR_LEN    32
+#define PRINT_RING_SIZE      64
 
 // รหัสจำลองสำหรับเมาส์ใน 256-bit Bitmap (Byte 30: 0xF0..0xF6 ไม่ชนกับ Keyboard 0x04..0xE7)
 #define VKEY_MOUSE_LEFT      0xF0
@@ -65,33 +72,104 @@ typedef enum {
     OP_JZ_VIRT = 6,
     OP_JNZ_VIRT = 7,
     OP_JMP = 8,
-    OP_MOUSE_MOVE = 9,   // arg8 = (uint8_t)(int8_t)dx, arg16 = (uint16_t)(uint8_t)(int8_t)dy
-    OP_MOUSE_WHEEL = 10  // arg8 = (uint8_t)(int8_t)wheel_delta
+    OP_MOUSE_MOVE = 9,      // arg8 = (uint8_t)(int8_t)dx, arg16 = (uint16_t)(uint8_t)(int8_t)dy
+    OP_MOUSE_WHEEL = 10,    // arg8 = (uint8_t)(int8_t)wheel_delta
+    OP_SET_IMM = 11,        // arg8 = var_idx, imm32 = val
+    OP_MOV = 12,            // arg8 = dst_idx, arg16 = src_idx
+    OP_MATH_IMM = 13,       // arg8 = dst_idx, arg16 = math_op (0:+,1:-,2:*,3:/,4:%), imm32 = val
+    OP_MATH_REG = 14,       // arg8 = dst_idx, arg16 = (math_op << 8) | src_idx
+    OP_CMP_IMM_JFALSE = 15, // arg8 = (cmp_op << 5) | var_idx, arg16 = target_pc, imm32 = val
+    OP_CMP_REG_JFALSE = 16, // arg8 = (cmp_op << 5) | var1_idx, arg16 = target_pc, imm32 = var2_idx
+    OP_PRINT_VAR = 17,      // arg8 = var_idx
+    OP_PRINT_STR = 18,      // arg8 = str_idx
+    OP_PRINT_STR_VAR = 19   // arg8 = str_idx, arg16 = var_idx
 } vm_opcode_t;
+
+typedef enum {
+    MATH_ADD = 0,
+    MATH_SUB = 1,
+    MATH_MUL = 2,
+    MATH_DIV = 3,
+    MATH_MOD = 4
+} vm_math_op_t;
+
+typedef enum {
+    CMP_EQ = 0,
+    CMP_NE = 1,
+    CMP_LT = 2,
+    CMP_LE = 3,
+    CMP_GT = 4,
+    CMP_GE = 5
+} vm_cmp_op_t;
 
 typedef struct {
     uint8_t opcode;
     uint8_t arg8;
     uint16_t arg16;
+    int32_t imm32;
 } vm_op_t;
 
 typedef struct {
     vm_op_t ops[MAX_VM_OPS];
     uint8_t len;
-    bool has_delay;
+    bool has_async;
 } vm_prog_t;
+
+typedef struct {
+    vm_op_t ops[MAX_INIT_OPS];
+    uint8_t len;
+} vm_init_prog_t;
 
 typedef struct {
     uint8_t trigger_key;
     bool active;
+    vm_init_prog_t on_init;
     vm_prog_t on_press;
     vm_prog_t on_release;
-    vm_prog_t on_hold;
     char script[MAX_SCRIPT_TEXT_LEN];
 } key_script_rule_t;
 
+typedef struct {
+    char var_names[MAX_VM_VARS][MAX_VAR_NAME_LEN];
+    uint8_t var_count;
+    char print_pool[MAX_PRINT_STRINGS][MAX_PRINT_STR_LEN];
+    uint8_t print_count;
+} vm_symtab_t;
+
 static key_script_rule_t s_script_rules[MAX_SCRIPT_RULES];
 static uint8_t s_rules_count = 0;
+static vm_symtab_t s_symtab;
+static int32_t s_vm_vars[MAX_VM_VARS] = {0};
+
+// Lock-free-style Ring Buffer สำหรับเก็บข้อความจากคำสั่ง print(...) ไปแสดงบนหน้าเว็บ
+typedef struct {
+    uint32_t seq;
+    uint32_t ts_ms;
+    uint8_t key_code;
+    char msg[64];
+} vm_log_entry_t;
+
+static vm_log_entry_t s_print_ring[PRINT_RING_SIZE];
+static uint32_t s_print_seq = 0;
+static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void vm_log_push(uint8_t key_code, const char *msg) {
+    uint32_t ts = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    portENTER_CRITICAL(&s_log_mux);
+    s_print_seq++;
+    uint32_t idx = (s_print_seq - 1U) % PRINT_RING_SIZE;
+    s_print_ring[idx].seq = s_print_seq;
+    s_print_ring[idx].ts_ms = ts;
+    s_print_ring[idx].key_code = key_code;
+    snprintf(s_print_ring[idx].msg, sizeof(s_print_ring[idx].msg), "%s", msg ? msg : "");
+    portEXIT_CRITICAL(&s_log_mux);
+}
+
+static void vm_log_clear(void) {
+    portENTER_CRITICAL(&s_log_mux);
+    memset(s_print_ring, 0, sizeof(s_print_ring));
+    portEXIT_CRITICAL(&s_log_mux);
+}
 
 // 256-bit Bitmap สำหรับจำสถานะปุ่มจริง (Physical USB) และปุ่มจำลอง (Virtual BLE) ทั้งคีย์บอร์ดและเมาส์
 static uint8_t s_phys_bitmap[32] = {0};
@@ -231,106 +309,412 @@ static const char *get_key_display_name(uint8_t code) {
 }
 
 // =========================================================================
-// 1.1 ตัวแปลภาษา KeyScript DSL -> Compact VM Bytecode
+// 1.1 ตัวแปลภาษา KeyScript DSL v2 -> Compact VM Bytecode
 // =========================================================================
+#define MAX_BREAKS_PER_LOOP 8
+
 typedef struct {
     int indent;
     bool is_else;
+    bool is_while;
+    uint8_t loop_start;
     uint8_t patch_idx;
+    bool has_cond_patch;
+    uint8_t break_patches[MAX_BREAKS_PER_LOOP];
+    uint8_t break_count;
 } block_frame_t;
 
-static void close_vm_blocks(vm_prog_t *prog, block_frame_t *stack, int *sp, int target_indent, bool next_is_else) {
-    while (*sp > 0 && stack[*sp - 1].indent > target_indent) {
-        (*sp)--;
-        prog->ops[stack[*sp].patch_idx].arg16 = prog->len;
+static bool is_valid_ident(const char *s) {
+    if (!s || (!isalpha((unsigned char)s[0]) && s[0] != '_')) return false;
+    for (size_t i = 1; s[i] != '\0'; i++) {
+        if (!isalnum((unsigned char)s[i]) && s[i] != '_') return false;
     }
-    if (next_is_else) {
-        if (*sp > 0 && stack[*sp - 1].indent == target_indent && !stack[*sp - 1].is_else && prog->len < MAX_VM_OPS) {
-            uint8_t if_patch = stack[*sp - 1].patch_idx;
-            uint8_t jmp_idx = prog->len;
-            prog->ops[prog->len++] = (vm_op_t){OP_JMP, 0, 0};
-            prog->ops[if_patch].arg16 = prog->len;
-            stack[*sp - 1].is_else = true;
-            stack[*sp - 1].patch_idx = jmp_idx;
-        }
-    } else {
-        while (*sp > 0 && stack[*sp - 1].indent >= target_indent) {
-            (*sp)--;
-            prog->ops[stack[*sp].patch_idx].arg16 = prog->len;
-        }
-    }
+    return true;
 }
 
-static bool parse_condition_expr(char *cond, uint8_t *out_op, uint8_t *out_kcode, int line_no, char *err_buf, size_t err_sz) {
-    while (*cond && isspace((unsigned char)*cond)) cond++;
-    bool neg = false;
-    if (strncasecmp(cond, "not ", 4) == 0) {
-        neg = true;
-        cond += 4;
-        while (*cond && isspace((unsigned char)*cond)) cond++;
-    }
-    size_t clen = strlen(cond);
-    while (clen > 0 && isspace((unsigned char)cond[clen - 1])) {
-        cond[--clen] = '\0';
-    }
-
-    if (clen > 14 && strncasecmp(cond, "is_virt_down(", 13) == 0 && cond[clen - 1] == ')') {
-        cond[clen - 1] = '\0';
-        if (!resolve_key_name(cond + 13, out_kcode)) {
-            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, cond + 13);
-            return false;
+static bool get_or_add_var(vm_symtab_t *sym, const char *name, uint8_t *out_idx) {
+    if (!is_valid_ident(name)) return false;
+    for (uint8_t i = 0; i < sym->var_count; i++) {
+        if (strcmp(sym->var_names[i], name) == 0) {
+            *out_idx = i;
+            return true;
         }
-        *out_op = neg ? OP_JNZ_VIRT : OP_JZ_VIRT;
-        return true;
     }
-    if (clen > 14 && strncasecmp(cond, "is_phys_down(", 13) == 0 && cond[clen - 1] == ')') {
-        cond[clen - 1] = '\0';
-        if (!resolve_key_name(cond + 13, out_kcode)) {
-            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, cond + 13);
-            return false;
-        }
-        *out_op = neg ? OP_JNZ_PHYS : OP_JZ_PHYS;
-        return true;
-    }
-    if (clen > 6 && strncasecmp(cond, "down(", 5) == 0 && cond[clen - 1] == ')') {
-        cond[clen - 1] = '\0';
-        if (!resolve_key_name(cond + 5, out_kcode)) {
-            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, cond + 5);
-            return false;
-        }
-        *out_op = neg ? OP_JNZ_VIRT : OP_JZ_VIRT;
-        return true;
-    }
-    if (clen > 6 && strncasecmp(cond, "press ", 6) == 0) {
-        if (!resolve_key_name(cond + 6, out_kcode)) {
-            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, cond + 6);
-            return false;
-        }
-        *out_op = neg ? OP_JNZ_VIRT : OP_JZ_VIRT;
-        return true;
-    }
-    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid condition '%s'", line_no, cond);
-    return false;
+    if (sym->var_count >= MAX_VM_VARS) return false;
+    uint8_t idx = sym->var_count++;
+    snprintf(sym->var_names[idx], MAX_VAR_NAME_LEN, "%s", name);
+    *out_idx = idx;
+    return true;
 }
 
-static bool parse_strict_int(const char *str, int min_v, int max_v, int *out_val) {
+static bool add_print_string(vm_symtab_t *sym, const char *text, uint8_t *out_idx) {
+    for (uint8_t i = 0; i < sym->print_count; i++) {
+        if (strcmp(sym->print_pool[i], text) == 0) {
+            *out_idx = i;
+            return true;
+        }
+    }
+    if (sym->print_count >= MAX_PRINT_STRINGS) return false;
+    uint8_t idx = sym->print_count++;
+    snprintf(sym->print_pool[idx], MAX_PRINT_STR_LEN, "%s", text);
+    *out_idx = idx;
+    return true;
+}
+
+static bool parse_strict_int32(const char *str, int32_t *out_val) {
     if (!str || !str[0]) return false;
     char *endp = NULL;
     long v = strtol(str, &endp, 10);
     if (!endp || *endp != '\0') return false;
+    *out_val = (int32_t)v;
+    return true;
+}
+
+static bool parse_strict_int(const char *str, int min_v, int max_v, int *out_val) {
+    int32_t v = 0;
+    if (!parse_strict_int32(str, &v)) return false;
     if (v < min_v || v > max_v) return false;
     *out_val = (int)v;
     return true;
 }
 
-static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *err_buf, size_t err_sz) {
+static void trim_inplace(char *s) {
+    char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+}
+
+static bool close_single_frame(vm_prog_t *prog, block_frame_t *f, int line_no, char *err_buf, size_t err_sz) {
+    if (f->is_while) {
+        if (prog->len >= MAX_VM_OPS) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions closing while loop", line_no);
+            return false;
+        }
+        prog->ops[prog->len++] = (vm_op_t){OP_JMP, 0, f->loop_start, 0};
+        if (f->has_cond_patch) {
+            prog->ops[f->patch_idx].arg16 = prog->len;
+        }
+        for (uint8_t b = 0; b < f->break_count; b++) {
+            prog->ops[f->break_patches[b]].arg16 = prog->len;
+        }
+    } else {
+        if (f->has_cond_patch) {
+            prog->ops[f->patch_idx].arg16 = prog->len;
+        }
+    }
+    return true;
+}
+
+static bool close_vm_blocks(vm_prog_t *prog, block_frame_t *stack, int *sp, int target_indent, bool next_is_else,
+                            int line_no, char *err_buf, size_t err_sz) {
+    while (*sp > 0 && stack[*sp - 1].indent > target_indent) {
+        (*sp)--;
+        if (!close_single_frame(prog, &stack[*sp], line_no, err_buf, err_sz)) return false;
+    }
+    if (next_is_else) {
+        if (*sp > 0 && stack[*sp - 1].indent == target_indent &&
+            !stack[*sp - 1].is_else && !stack[*sp - 1].is_while && prog->len < MAX_VM_OPS) {
+            uint8_t if_patch = stack[*sp - 1].patch_idx;
+            uint8_t jmp_idx = prog->len;
+            prog->ops[prog->len++] = (vm_op_t){OP_JMP, 0, 0, 0};
+            prog->ops[if_patch].arg16 = prog->len;
+            stack[*sp - 1].is_else = true;
+            stack[*sp - 1].patch_idx = jmp_idx;
+            stack[*sp - 1].has_cond_patch = true;
+        }
+    } else {
+        while (*sp > 0 && stack[*sp - 1].indent >= target_indent) {
+            (*sp)--;
+            if (!close_single_frame(prog, &stack[*sp], line_no, err_buf, err_sz)) return false;
+        }
+    }
+    return true;
+}
+
+static bool parse_condition_op(char *cond, vm_symtab_t *sym, vm_op_t *out_ins, bool *out_always_true,
+                               int line_no, char *err_buf, size_t err_sz) {
+    *out_always_true = false;
+    trim_inplace(cond);
+    if (strcasecmp(cond, "true") == 0 || strcmp(cond, "1") == 0) {
+        *out_always_true = true;
+        return true;
+    }
+
+    bool neg = false;
+    if (strncasecmp(cond, "not ", 4) == 0) {
+        neg = true;
+        cond += 4;
+        trim_inplace(cond);
+    }
+
+    size_t clen = strlen(cond);
+    uint8_t kcode = 0;
+
+    if (clen > 14 && strncasecmp(cond, "is_virt_down(", 13) == 0 && cond[clen - 1] == ')') {
+        cond[clen - 1] = '\0';
+        if (!resolve_key_name(cond + 13, &kcode)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, cond + 13);
+            return false;
+        }
+        *out_ins = (vm_op_t){neg ? OP_JNZ_VIRT : OP_JZ_VIRT, kcode, 0, 0};
+        return true;
+    }
+    if (clen > 14 && strncasecmp(cond, "is_phys_down(", 13) == 0 && cond[clen - 1] == ')') {
+        cond[clen - 1] = '\0';
+        if (!resolve_key_name(cond + 13, &kcode)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, cond + 13);
+            return false;
+        }
+        *out_ins = (vm_op_t){neg ? OP_JNZ_PHYS : OP_JZ_PHYS, kcode, 0, 0};
+        return true;
+    }
+    if (clen > 6 && strncasecmp(cond, "down(", 5) == 0 && cond[clen - 1] == ')') {
+        cond[clen - 1] = '\0';
+        if (!resolve_key_name(cond + 5, &kcode)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, cond + 5);
+            return false;
+        }
+        *out_ins = (vm_op_t){neg ? OP_JNZ_VIRT : OP_JZ_VIRT, kcode, 0, 0};
+        return true;
+    }
+
+    // ตรวจสอบเงื่อนไขเปรียบเทียบตัวแปร: var <op> val/var2
+    const char *ops[] = {"==", "!=", "<=", ">=", "<", ">"};
+    const vm_cmp_op_t cmp_codes[] = {CMP_EQ, CMP_NE, CMP_LE, CMP_GE, CMP_LT, CMP_GT};
+    const vm_cmp_op_t cmp_neg[]   = {CMP_NE, CMP_EQ, CMP_GT, CMP_LT, CMP_GE, CMP_LE};
+
+    for (int oi = 0; oi < 6; oi++) {
+        char *pos = strstr(cond, ops[oi]);
+        if (pos) {
+            char lhs[32] = {0};
+            char rhs[32] = {0};
+            size_t llen = (size_t)(pos - cond);
+            if (llen >= sizeof(lhs)) llen = sizeof(lhs) - 1;
+            memcpy(lhs, cond, llen);
+            lhs[llen] = '\0';
+            snprintf(rhs, sizeof(rhs), "%s", pos + strlen(ops[oi]));
+            trim_inplace(lhs);
+            trim_inplace(rhs);
+
+            uint8_t v1 = 0;
+            if (!get_or_add_var(sym, lhs, &v1)) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, lhs);
+                return false;
+            }
+            vm_cmp_op_t cop = neg ? cmp_neg[oi] : cmp_codes[oi];
+            int32_t imm = 0;
+            if (parse_strict_int32(rhs, &imm)) {
+                *out_ins = (vm_op_t){OP_CMP_IMM_JFALSE, (uint8_t)(((uint8_t)cop << 5) | (v1 & 0x1F)), 0, imm};
+                return true;
+            }
+            uint8_t v2 = 0;
+            if (get_or_add_var(sym, rhs, &v2)) {
+                *out_ins = (vm_op_t){OP_CMP_REG_JFALSE, (uint8_t)(((uint8_t)cop << 5) | (v1 & 0x1F)), 0, (int32_t)v2};
+                return true;
+            }
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid comparison RHS '%s'", line_no, rhs);
+            return false;
+        }
+    }
+
+    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid condition '%s'", line_no, cond);
+    return false;
+}
+
+static bool parse_assignment_stmt(const char *stmt, vm_symtab_t *sym, vm_op_t *out_ops, uint8_t *out_count,
+                                  int line_no, char *err_buf, size_t err_sz) {
+    *out_count = 0;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", stmt);
+
+    // 1. Compound assignment: +=, -=, *=, /=, %=
+    const char *cops[] = {"+=", "-=", "*=", "/=", "%="};
+    const vm_math_op_t mcodes[] = {MATH_ADD, MATH_SUB, MATH_MUL, MATH_DIV, MATH_MOD};
+    for (int i = 0; i < 5; i++) {
+        char *pos = strstr(buf, cops[i]);
+        if (pos) {
+            *pos = '\0';
+            char *lhs = buf;
+            char *rhs = pos + 2;
+            trim_inplace(lhs);
+            trim_inplace(rhs);
+            uint8_t dst = 0;
+            if (!get_or_add_var(sym, lhs, &dst)) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, lhs);
+                return false;
+            }
+            int32_t imm = 0;
+            if (parse_strict_int32(rhs, &imm)) {
+                out_ops[(*out_count)++] = (vm_op_t){OP_MATH_IMM, dst, (uint16_t)mcodes[i], imm};
+                return true;
+            }
+            uint8_t src = 0;
+            if (get_or_add_var(sym, rhs, &src)) {
+                out_ops[(*out_count)++] = (vm_op_t){OP_MATH_REG, dst, (uint16_t)(((uint16_t)mcodes[i] << 8) | src), 0};
+                return true;
+            }
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid RHS '%s'", line_no, rhs);
+            return false;
+        }
+    }
+
+    // 2. Simple assignment: dst = expr
+    char *eq = strchr(buf, '=');
+    if (!eq || eq[1] == '=') return false;
+    *eq = '\0';
+    char *lhs = buf;
+    char *rhs = eq + 1;
+    trim_inplace(lhs);
+    trim_inplace(rhs);
+
+    uint8_t dst = 0;
+    if (!get_or_add_var(sym, lhs, &dst)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, lhs);
+        return false;
+    }
+
+    // Check binary expression on RHS: op1 (+|-|*|/|%) op2
+    char *op_pos = NULL;
+    vm_math_op_t mop = MATH_ADD;
+    for (size_t i = 1; rhs[i] != '\0'; i++) {
+        char c = rhs[i];
+        if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%') {
+            op_pos = &rhs[i];
+            if (c == '+') mop = MATH_ADD;
+            else if (c == '-') mop = MATH_SUB;
+            else if (c == '*') mop = MATH_MUL;
+            else if (c == '/') mop = MATH_DIV;
+            else mop = MATH_MOD;
+            break;
+        }
+    }
+
+    if (!op_pos) {
+        int32_t imm = 0;
+        if (parse_strict_int32(rhs, &imm)) {
+            out_ops[(*out_count)++] = (vm_op_t){OP_SET_IMM, dst, 0, imm};
+            return true;
+        }
+        uint8_t src = 0;
+        if (get_or_add_var(sym, rhs, &src)) {
+            out_ops[(*out_count)++] = (vm_op_t){OP_MOV, dst, src, 0};
+            return true;
+        }
+        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid value '%s'", line_no, rhs);
+        return false;
+    }
+
+    *op_pos = '\0';
+    char *a_str = rhs;
+    char *b_str = op_pos + 1;
+    trim_inplace(a_str);
+    trim_inplace(b_str);
+
+    int32_t a_imm = 0, b_imm = 0;
+    bool a_is_imm = parse_strict_int32(a_str, &a_imm);
+    bool b_is_imm = parse_strict_int32(b_str, &b_imm);
+
+    if (a_is_imm) {
+        out_ops[(*out_count)++] = (vm_op_t){OP_SET_IMM, dst, 0, a_imm};
+    } else {
+        uint8_t a_var = 0;
+        if (!get_or_add_var(sym, a_str, &a_var)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, a_str);
+            return false;
+        }
+        if (a_var != dst) {
+            out_ops[(*out_count)++] = (vm_op_t){OP_MOV, dst, a_var, 0};
+        }
+    }
+
+    if (b_is_imm) {
+        out_ops[(*out_count)++] = (vm_op_t){OP_MATH_IMM, dst, (uint16_t)mop, b_imm};
+    } else {
+        uint8_t b_var = 0;
+        if (!get_or_add_var(sym, b_str, &b_var)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, b_str);
+            return false;
+        }
+        out_ops[(*out_count)++] = (vm_op_t){OP_MATH_REG, dst, (uint16_t)(((uint16_t)mop << 8) | b_var), 0};
+    }
+    return true;
+}
+
+static bool parse_print_stmt(const char *s, vm_symtab_t *sym, vm_op_t *out_op, int line_no, char *err_buf, size_t err_sz) {
+    size_t slen = strlen(s);
+    if (slen < 7 || strncasecmp(s, "print(", 6) != 0 || s[slen - 1] != ')') return false;
+
+    char inner[128];
+    size_t ilen = slen - 7;
+    if (ilen >= sizeof(inner)) ilen = sizeof(inner) - 1;
+    memcpy(inner, s + 6, ilen);
+    inner[ilen] = '\0';
+    trim_inplace(inner);
+
+    if (inner[0] == '\0') {
+        uint8_t sidx = 0;
+        if (!add_print_string(sym, "", &sidx)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Print string pool full", line_no);
+            return false;
+        }
+        *out_op = (vm_op_t){OP_PRINT_STR, sidx, 0, 0};
+        return true;
+    }
+
+    if (inner[0] == '"' || inner[0] == '\'') {
+        char q = inner[0];
+        char *endq = strchr(inner + 1, q);
+        if (!endq) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unterminated string in print()", line_no);
+            return false;
+        }
+        *endq = '\0';
+        uint8_t sidx = 0;
+        if (!add_print_string(sym, inner + 1, &sidx)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Print string pool full", line_no);
+            return false;
+        }
+        char *rest = endq + 1;
+        trim_inplace(rest);
+        if (rest[0] == '\0') {
+            *out_op = (vm_op_t){OP_PRINT_STR, sidx, 0, 0};
+            return true;
+        }
+        if (rest[0] == ',') {
+            rest++;
+            trim_inplace(rest);
+            uint8_t vidx = 0;
+            if (!get_or_add_var(sym, rest, &vidx)) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s' in print()", line_no, rest);
+                return false;
+            }
+            *out_op = (vm_op_t){OP_PRINT_STR_VAR, sidx, vidx, 0};
+            return true;
+        }
+        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid print() syntax", line_no);
+        return false;
+    }
+
+    uint8_t vidx = 0;
+    if (!get_or_add_var(sym, inner, &vidx)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s' in print()", line_no, inner);
+        return false;
+    }
+    *out_op = (vm_op_t){OP_PRINT_VAR, vidx, 0, 0};
+    return true;
+}
+
+static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symtab_t *sym, char *err_buf, size_t err_sz) {
+    memset(&rule->on_init, 0, sizeof(vm_init_prog_t));
     memset(&rule->on_press, 0, sizeof(vm_prog_t));
     memset(&rule->on_release, 0, sizeof(vm_prog_t));
-    memset(&rule->on_hold, 0, sizeof(vm_prog_t));
     if (err_buf && err_sz > 0) err_buf[0] = '\0';
     if (!src || src[0] == '\0') return true;
 
     vm_prog_t *cur_prog = NULL;
+    bool ignoring_legacy_hold = false;
     block_frame_t stack[12];
     int sp = 0;
     int line_no = 0;
@@ -348,10 +732,16 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
         if (*p == '\n') p++;
         line[len] = '\0';
 
+        // ตัดคอมเมนต์ (ไม่ตัด # หรือ // ที่อยู่ในเครื่องหมายคำพูด "..." / '...')
+        bool in_sq = false, in_dq = false;
         for (size_t i = 0; line[i] != '\0'; i++) {
-            if (line[i] == '#' || (line[i] == '/' && line[i + 1] == '/')) {
-                line[i] = '\0';
-                break;
+            if (line[i] == '\'' && !in_dq) in_sq = !in_sq;
+            else if (line[i] == '"' && !in_sq) in_dq = !in_dq;
+            else if (!in_sq && !in_dq) {
+                if (line[i] == '#' || (line[i] == '/' && line[i + 1] == '/')) {
+                    line[i] = '\0';
+                    break;
+                }
             }
         }
 
@@ -371,8 +761,9 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
 
         if (indent == 0 && s[slen - 1] == ':') {
             if (cur_prog) {
-                close_vm_blocks(cur_prog, stack, &sp, 0, false);
+                if (!close_vm_blocks(cur_prog, stack, &sp, 0, false, line_no, err_buf, err_sz)) return false;
             }
+            ignoring_legacy_hold = false;
             s[--slen] = '\0';
             while (slen > 0 && isspace((unsigned char)s[slen - 1])) {
                 s[--slen] = '\0';
@@ -382,59 +773,83 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
             } else if (strcasecmp(s, "on_release") == 0 || strcasecmp(s, "release") == 0) {
                 cur_prog = &rule->on_release;
             } else if (strcasecmp(s, "on_hold") == 0 || strcasecmp(s, "hold") == 0) {
-                cur_prog = &rule->on_hold;
-            } else if (strncasecmp(s, "if press ", 9) == 0) {
-                cur_prog = (rule->on_press.len == 0) ? &rule->on_press : &rule->on_hold;
-            } else if (strncasecmp(s, "if release ", 11) == 0) {
-                cur_prog = &rule->on_release;
+                // ข้ามบล็อก on_hold เก่าเพื่อ Backward Compatibility กับ NVS เดิม
+                cur_prog = NULL;
+                ignoring_legacy_hold = true;
             } else {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown event '%s:'", line_no, s);
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown event '%s:' (use on_press: or on_release:)", line_no, s);
                 return false;
             }
             sp = 0;
             continue;
         }
 
+        if (ignoring_legacy_hold) {
+            continue;
+        }
+
+        // Top-level variable initialization (e.g., i = 0) before on_press/on_release
         if (!cur_prog) {
-            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Statement outside on_press/on_release/on_hold", line_no);
+            if (indent == 0 && strchr(s, '=') != NULL) {
+                vm_op_t aops[2];
+                uint8_t acnt = 0;
+                if (!parse_assignment_stmt(s, sym, aops, &acnt, line_no, err_buf, err_sz)) {
+                    return false;
+                }
+                if (rule->on_init.len + acnt > MAX_INIT_OPS) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many top-level init statements", line_no);
+                    return false;
+                }
+                for (uint8_t k = 0; k < acnt; k++) {
+                    rule->on_init.ops[rule->on_init.len++] = aops[k];
+                }
+                continue;
+            }
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Statement outside on_press/on_release (only variable init allowed)", line_no);
             return false;
         }
 
         if (strcasecmp(s, "else:") == 0 || strcasecmp(s, "else") == 0) {
             while (sp > 0 && stack[sp - 1].indent > indent) {
                 sp--;
-                cur_prog->ops[stack[sp].patch_idx].arg16 = cur_prog->len;
+                if (!close_single_frame(cur_prog, &stack[sp], line_no, err_buf, err_sz)) return false;
             }
-            if (sp == 0 || stack[sp - 1].indent != indent || stack[sp - 1].is_else || cur_prog->len >= MAX_VM_OPS) {
+            if (sp == 0 || stack[sp - 1].indent != indent || stack[sp - 1].is_else || stack[sp - 1].is_while || cur_prog->len >= MAX_VM_OPS) {
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: 'else:' without matching 'if'", line_no);
                 return false;
             }
-            close_vm_blocks(cur_prog, stack, &sp, indent, true);
+            if (!close_vm_blocks(cur_prog, stack, &sp, indent, true, line_no, err_buf, err_sz)) return false;
             continue;
         }
 
         if (strncasecmp(s, "elif ", 5) == 0 && s[slen - 1] == ':') {
             while (sp > 0 && stack[sp - 1].indent > indent) {
                 sp--;
-                cur_prog->ops[stack[sp].patch_idx].arg16 = cur_prog->len;
+                if (!close_single_frame(cur_prog, &stack[sp], line_no, err_buf, err_sz)) return false;
             }
-            if (sp == 0 || stack[sp - 1].indent != indent || stack[sp - 1].is_else || sp >= 12 || cur_prog->len + 2 > MAX_VM_OPS) {
+            if (sp == 0 || stack[sp - 1].indent != indent || stack[sp - 1].is_else || stack[sp - 1].is_while || sp >= 12 || cur_prog->len + 2 > MAX_VM_OPS) {
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: 'elif' without matching 'if'", line_no);
                 return false;
             }
-            close_vm_blocks(cur_prog, stack, &sp, indent, true);
+            if (!close_vm_blocks(cur_prog, stack, &sp, indent, true, line_no, err_buf, err_sz)) return false;
             s[slen - 1] = '\0';
-            uint8_t op = OP_NOP, kcode = 0;
-            if (!parse_condition_expr(s + 5, &op, &kcode, line_no, err_buf, err_sz)) {
+            vm_op_t cond_ins;
+            bool always_true = false;
+            if (!parse_condition_op(s + 5, sym, &cond_ins, &always_true, line_no, err_buf, err_sz)) {
                 return false;
             }
-            uint8_t patch_idx = cur_prog->len;
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){op, kcode, 0};
-            stack[sp++] = (block_frame_t){indent, false, patch_idx};
+            block_frame_t frame = {0};
+            frame.indent = indent;
+            if (!always_true) {
+                frame.patch_idx = cur_prog->len;
+                frame.has_cond_patch = true;
+                cur_prog->ops[cur_prog->len++] = cond_ins;
+            }
+            stack[sp++] = frame;
             continue;
         }
 
-        close_vm_blocks(cur_prog, stack, &sp, indent, false);
+        if (!close_vm_blocks(cur_prog, stack, &sp, indent, false, line_no, err_buf, err_sz)) return false;
 
         if (strncasecmp(s, "if ", 3) == 0 && s[slen - 1] == ':') {
             if (sp >= 12 || cur_prog->len >= MAX_VM_OPS) {
@@ -442,19 +857,115 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
                 return false;
             }
             s[slen - 1] = '\0';
-            uint8_t op = OP_NOP, kcode = 0;
-            if (!parse_condition_expr(s + 3, &op, &kcode, line_no, err_buf, err_sz)) {
+            vm_op_t cond_ins;
+            bool always_true = false;
+            if (!parse_condition_op(s + 3, sym, &cond_ins, &always_true, line_no, err_buf, err_sz)) {
                 return false;
             }
-            uint8_t patch_idx = cur_prog->len;
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){op, kcode, 0};
-            stack[sp++] = (block_frame_t){indent, false, patch_idx};
+            block_frame_t frame = {0};
+            frame.indent = indent;
+            if (!always_true) {
+                frame.patch_idx = cur_prog->len;
+                frame.has_cond_patch = true;
+                cur_prog->ops[cur_prog->len++] = cond_ins;
+            }
+            stack[sp++] = frame;
+            continue;
+        }
+
+        if (strncasecmp(s, "while ", 6) == 0 && s[slen - 1] == ':') {
+            if (sp >= 12 || cur_prog->len + 2 > MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Script nesting/length limit exceeded", line_no);
+                return false;
+            }
+            s[slen - 1] = '\0';
+            uint8_t loop_start = cur_prog->len;
+            vm_op_t cond_ins;
+            bool always_true = false;
+            if (!parse_condition_op(s + 6, sym, &cond_ins, &always_true, line_no, err_buf, err_sz)) {
+                return false;
+            }
+            block_frame_t frame = {0};
+            frame.indent = indent;
+            frame.is_while = true;
+            frame.loop_start = loop_start;
+            if (!always_true) {
+                frame.patch_idx = cur_prog->len;
+                frame.has_cond_patch = true;
+                cur_prog->ops[cur_prog->len++] = cond_ins;
+            }
+            stack[sp++] = frame;
+            cur_prog->has_async = true;
+            continue;
+        }
+
+        if (strcasecmp(s, "break") == 0) {
+            int w_idx = -1;
+            for (int k = sp - 1; k >= 0; k--) {
+                if (stack[k].is_while) { w_idx = k; break; }
+            }
+            if (w_idx < 0) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: 'break' outside while loop", line_no);
+                return false;
+            }
+            if (cur_prog->len >= MAX_VM_OPS || stack[w_idx].break_count >= MAX_BREAKS_PER_LOOP) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions/breaks", line_no);
+                return false;
+            }
+            stack[w_idx].break_patches[stack[w_idx].break_count++] = cur_prog->len;
+            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_JMP, 0, 0, 0};
+            continue;
+        }
+
+        if (strcasecmp(s, "continue") == 0) {
+            int w_idx = -1;
+            for (int k = sp - 1; k >= 0; k--) {
+                if (stack[k].is_while) { w_idx = k; break; }
+            }
+            if (w_idx < 0) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: 'continue' outside while loop", line_no);
+                return false;
+            }
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
+            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_JMP, 0, stack[w_idx].loop_start, 0};
             continue;
         }
 
         if (strcasecmp(s, "pass") == 0) {
             if (cur_prog->len < MAX_VM_OPS) {
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_NOP, 0, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_NOP, 0, 0, 0};
+            }
+            continue;
+        }
+
+        if (strncasecmp(s, "print(", 6) == 0) {
+            vm_op_t pop;
+            if (!parse_print_stmt(s, sym, &pop, line_no, err_buf, err_sz)) {
+                return false;
+            }
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
+            cur_prog->ops[cur_prog->len++] = pop;
+            continue;
+        }
+
+        if (strchr(s, '=') != NULL) {
+            vm_op_t aops[2];
+            uint8_t acnt = 0;
+            if (!parse_assignment_stmt(s, sym, aops, &acnt, line_no, err_buf, err_sz)) {
+                return false;
+            }
+            if (cur_prog->len + acnt > MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
+            for (uint8_t k = 0; k < acnt; k++) {
+                cur_prog->ops[cur_prog->len++] = aops[k];
             }
             continue;
         }
@@ -471,19 +982,15 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, arg1);
                 return false;
             }
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
             if (kcode == VKEY_WHEEL_UP || kcode == VKEY_WHEEL_DOWN) {
-                if (cur_prog->len >= MAX_VM_OPS) {
-                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
-                    return false;
-                }
                 int8_t w = (kcode == VKEY_WHEEL_UP) ? 1 : -1;
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)w, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)w, 0, 0};
             } else {
-                if (cur_prog->len >= MAX_VM_OPS) {
-                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
-                    return false;
-                }
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0, 0};
             }
         } else if (n == 2 && strcasecmp(cmd, "release") == 0) {
             uint8_t kcode = 0;
@@ -491,16 +998,14 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, arg1);
                 return false;
             }
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
             if (kcode == VKEY_WHEEL_UP || kcode == VKEY_WHEEL_DOWN) {
-                if (cur_prog->len < MAX_VM_OPS) {
-                    cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_NOP, 0, 0};
-                }
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_NOP, 0, 0, 0};
             } else {
-                if (cur_prog->len >= MAX_VM_OPS) {
-                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
-                    return false;
-                }
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0, 0};
             }
         } else if ((n == 2 || n == 3) && strcasecmp(cmd, "tap") == 0) {
             uint8_t kcode = 0;
@@ -519,16 +1024,16 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
                     return false;
                 }
                 int8_t w = (kcode == VKEY_WHEEL_UP) ? 1 : -1;
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)w, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)w, 0, 0};
             } else {
                 if (cur_prog->len + 3 > MAX_VM_OPS) {
                     if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
                     return false;
                 }
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0};
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, (uint16_t)ms_val};
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0};
-                cur_prog->has_delay = true;
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, (uint16_t)ms_val, 0};
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0, 0};
+                cur_prog->has_async = true;
             }
         } else if (n == 2 && (strcasecmp(cmd, "delay") == 0 || strcasecmp(cmd, "wait") == 0 || strcasecmp(cmd, "sleep") == 0)) {
             int ms = 0;
@@ -540,8 +1045,8 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
                 return false;
             }
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, (uint16_t)ms};
-            cur_prog->has_delay = true;
+            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, (uint16_t)ms, 0};
+            cur_prog->has_async = true;
         } else if (n == 3 && strcasecmp(cmd, "mouse_move") == 0) {
             int dx = 0, dy = 0;
             if (!parse_strict_int(arg1, -127, 127, &dx) || !parse_strict_int(arg2, -127, 127, &dy)) {
@@ -555,7 +1060,8 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
             cur_prog->ops[cur_prog->len++] = (vm_op_t){
                 OP_MOUSE_MOVE,
                 (uint8_t)(int8_t)dx,
-                (uint16_t)(uint8_t)(int8_t)dy
+                (uint16_t)(uint8_t)(int8_t)dy,
+                0
             };
         } else if (n == 2 && strcasecmp(cmd, "mouse_wheel") == 0) {
             int w = 0;
@@ -567,7 +1073,7 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
                 if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
                 return false;
             }
-            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)(int8_t)w, 0};
+            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)(int8_t)w, 0, 0};
         } else {
             if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown command '%s'", line_no, s);
             return false;
@@ -575,7 +1081,7 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, char *er
     }
 
     if (cur_prog) {
-        close_vm_blocks(cur_prog, stack, &sp, 0, false);
+        if (!close_vm_blocks(cur_prog, stack, &sp, 0, false, line_no, err_buf, err_sz)) return false;
     }
     return true;
 }
@@ -737,152 +1243,352 @@ static void reset_mouse_states(void) {
     sync_virtual_mouse_ble(0, 0, 0, true);
 }
 
+#define MAX_VM_SLOTS 8
+
 typedef struct {
+    bool stop_all;
+    uint8_t trigger_key;
     vm_prog_t prog;
 } vm_job_t;
 
-static QueueHandle_t s_vm_queue = NULL;
+typedef struct {
+    bool active;
+    uint8_t trigger_key;
+    uint8_t pc;
+    TickType_t wake_tick;
+    vm_prog_t prog;
+} vm_slot_t;
 
-// รัน Bytecode ของ KeyScript (รองรับสั่งกดข้ามอุปกรณ์ Keyboard <-> Mouse ได้ไร้รอยต่อ)
-static void execute_vm_prog(const vm_prog_t *prog, bool allow_sleep) {
+static QueueHandle_t s_vm_queue = NULL;
+static vm_slot_t s_vm_slots[MAX_VM_SLOTS];
+
+static inline int32_t vm_apply_math(int32_t a, int32_t b, uint8_t mop) {
+    switch (mop) {
+    case MATH_ADD: return a + b;
+    case MATH_SUB: return a - b;
+    case MATH_MUL: return a * b;
+    case MATH_DIV: return (b != 0) ? (a / b) : 0;
+    case MATH_MOD: return (b != 0) ? (a % b) : 0;
+    default: return a;
+    }
+}
+
+static inline bool vm_eval_cmp(int32_t a, int32_t b, uint8_t cop) {
+    switch (cop) {
+    case CMP_EQ: return a == b;
+    case CMP_NE: return a != b;
+    case CMP_LT: return a < b;
+    case CMP_LE: return a <= b;
+    case CMP_GT: return a > b;
+    case CMP_GE: return a >= b;
+    default: return false;
+    }
+}
+
+// รันคำสั่ง 1 ขั้นตอนของ KeyScript VM v2 (คืนค่า ms ที่ต้องรอถ้าเจอ OP_DELAY, -1 ถ้าจบโปรแกรม, 0 ถ้าไปต่อทันที)
+static int32_t vm_exec_one_op(const vm_op_t *ops, uint8_t len, uint8_t *pc_ptr, uint8_t trigger_key) {
+    if (*pc_ptr >= len) return -1;
+    vm_op_t ins = ops[*pc_ptr];
+    switch (ins.opcode) {
+    case OP_NOP:
+        (*pc_ptr)++;
+        return 0;
+    case OP_PRESS: {
+        bool changed = false;
+        portENTER_CRITICAL(&s_state_mux);
+        if (!bitmap_get(s_virt_bitmap, ins.arg8)) {
+            bitmap_set(s_virt_bitmap, ins.arg8, true);
+            changed = true;
+        }
+        portEXIT_CRITICAL(&s_state_mux);
+        if (changed) {
+            if (ins.arg8 >= VKEY_MOUSE_LEFT && ins.arg8 <= VKEY_MOUSE_FORWARD) {
+                sync_virtual_mouse_ble(0, 0, 0, true);
+            } else {
+                sync_virtual_keyboard_ble(true);
+            }
+        }
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_RELEASE: {
+        bool changed = false;
+        portENTER_CRITICAL(&s_state_mux);
+        if (bitmap_get(s_virt_bitmap, ins.arg8)) {
+            bitmap_set(s_virt_bitmap, ins.arg8, false);
+            changed = true;
+        }
+        portEXIT_CRITICAL(&s_state_mux);
+        if (changed) {
+            if (ins.arg8 >= VKEY_MOUSE_LEFT && ins.arg8 <= VKEY_MOUSE_FORWARD) {
+                sync_virtual_mouse_ble(0, 0, 0, true);
+            } else {
+                sync_virtual_keyboard_ble(true);
+            }
+        }
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_DELAY:
+        (*pc_ptr)++;
+        return (int32_t)ins.arg16;
+    case OP_JZ_PHYS: {
+        bool down;
+        portENTER_CRITICAL(&s_state_mux);
+        down = bitmap_get(s_phys_bitmap, ins.arg8);
+        portEXIT_CRITICAL(&s_state_mux);
+        *pc_ptr = down ? (uint8_t)(*pc_ptr + 1) : (uint8_t)ins.arg16;
+        return 0;
+    }
+    case OP_JNZ_PHYS: {
+        bool down;
+        portENTER_CRITICAL(&s_state_mux);
+        down = bitmap_get(s_phys_bitmap, ins.arg8);
+        portEXIT_CRITICAL(&s_state_mux);
+        *pc_ptr = down ? (uint8_t)ins.arg16 : (uint8_t)(*pc_ptr + 1);
+        return 0;
+    }
+    case OP_JZ_VIRT: {
+        bool down;
+        portENTER_CRITICAL(&s_state_mux);
+        down = bitmap_get(s_virt_bitmap, ins.arg8);
+        portEXIT_CRITICAL(&s_state_mux);
+        *pc_ptr = down ? (uint8_t)(*pc_ptr + 1) : (uint8_t)ins.arg16;
+        return 0;
+    }
+    case OP_JNZ_VIRT: {
+        bool down;
+        portENTER_CRITICAL(&s_state_mux);
+        down = bitmap_get(s_virt_bitmap, ins.arg8);
+        portEXIT_CRITICAL(&s_state_mux);
+        *pc_ptr = down ? (uint8_t)ins.arg16 : (uint8_t)(*pc_ptr + 1);
+        return 0;
+    }
+    case OP_JMP:
+        *pc_ptr = (uint8_t)ins.arg16;
+        return 0;
+    case OP_MOUSE_MOVE: {
+        int8_t dx = (int8_t)ins.arg8;
+        int8_t dy = (int8_t)(uint8_t)ins.arg16;
+        sync_virtual_mouse_ble(dx, dy, 0, true);
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_MOUSE_WHEEL: {
+        int8_t w = (int8_t)ins.arg8;
+        sync_virtual_mouse_ble(0, 0, w, true);
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_SET_IMM:
+        if (ins.arg8 < MAX_VM_VARS) {
+            portENTER_CRITICAL(&s_state_mux);
+            s_vm_vars[ins.arg8] = ins.imm32;
+            portEXIT_CRITICAL(&s_state_mux);
+        }
+        (*pc_ptr)++;
+        return 0;
+    case OP_MOV:
+        if (ins.arg8 < MAX_VM_VARS && ins.arg16 < MAX_VM_VARS) {
+            portENTER_CRITICAL(&s_state_mux);
+            s_vm_vars[ins.arg8] = s_vm_vars[ins.arg16];
+            portEXIT_CRITICAL(&s_state_mux);
+        }
+        (*pc_ptr)++;
+        return 0;
+    case OP_MATH_IMM:
+        if (ins.arg8 < MAX_VM_VARS) {
+            portENTER_CRITICAL(&s_state_mux);
+            s_vm_vars[ins.arg8] = vm_apply_math(s_vm_vars[ins.arg8], ins.imm32, (uint8_t)ins.arg16);
+            portEXIT_CRITICAL(&s_state_mux);
+        }
+        (*pc_ptr)++;
+        return 0;
+    case OP_MATH_REG: {
+        uint8_t mop = (uint8_t)(ins.arg16 >> 8);
+        uint8_t src = (uint8_t)(ins.arg16 & 0xFF);
+        if (ins.arg8 < MAX_VM_VARS && src < MAX_VM_VARS) {
+            portENTER_CRITICAL(&s_state_mux);
+            s_vm_vars[ins.arg8] = vm_apply_math(s_vm_vars[ins.arg8], s_vm_vars[src], mop);
+            portEXIT_CRITICAL(&s_state_mux);
+        }
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_CMP_IMM_JFALSE: {
+        uint8_t cop = (uint8_t)(ins.arg8 >> 5);
+        uint8_t vidx = (uint8_t)(ins.arg8 & 0x1F);
+        int32_t v = 0;
+        portENTER_CRITICAL(&s_state_mux);
+        v = s_vm_vars[vidx];
+        portEXIT_CRITICAL(&s_state_mux);
+        *pc_ptr = vm_eval_cmp(v, ins.imm32, cop) ? (uint8_t)(*pc_ptr + 1) : (uint8_t)ins.arg16;
+        return 0;
+    }
+    case OP_CMP_REG_JFALSE: {
+        uint8_t cop = (uint8_t)(ins.arg8 >> 5);
+        uint8_t v1 = (uint8_t)(ins.arg8 & 0x1F);
+        uint8_t v2 = (uint8_t)(ins.imm32 & 0x1F);
+        int32_t a = 0, b = 0;
+        portENTER_CRITICAL(&s_state_mux);
+        a = s_vm_vars[v1];
+        b = s_vm_vars[v2];
+        portEXIT_CRITICAL(&s_state_mux);
+        *pc_ptr = vm_eval_cmp(a, b, cop) ? (uint8_t)(*pc_ptr + 1) : (uint8_t)ins.arg16;
+        return 0;
+    }
+    case OP_PRINT_VAR: {
+        int32_t v = 0;
+        if (ins.arg8 < MAX_VM_VARS) {
+            portENTER_CRITICAL(&s_state_mux);
+            v = s_vm_vars[ins.arg8];
+            portEXIT_CRITICAL(&s_state_mux);
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%ld", (long)v);
+        vm_log_push(trigger_key, buf);
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_PRINT_STR: {
+        if (ins.arg8 < s_symtab.print_count) {
+            vm_log_push(trigger_key, s_symtab.print_pool[ins.arg8]);
+        }
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_PRINT_STR_VAR: {
+        int32_t v = 0;
+        if (ins.arg16 < MAX_VM_VARS) {
+            portENTER_CRITICAL(&s_state_mux);
+            v = s_vm_vars[ins.arg16];
+            portEXIT_CRITICAL(&s_state_mux);
+        }
+        char buf[64];
+        const char *prefix = (ins.arg8 < s_symtab.print_count) ? s_symtab.print_pool[ins.arg8] : "";
+        snprintf(buf, sizeof(buf), "%s %ld", prefix, (long)v);
+        vm_log_push(trigger_key, buf);
+        (*pc_ptr)++;
+        return 0;
+    }
+    default:
+        *pc_ptr = len;
+        return -1;
+    }
+}
+
+static void execute_vm_sync(uint8_t trigger_key, const vm_op_t *ops, uint8_t len) {
     uint8_t pc = 0;
     uint16_t guard = 0;
+    while (pc < len && guard++ < 128) {
+        if (vm_exec_one_op(ops, len, &pc, trigger_key) < 0) break;
+    }
+}
 
-    while (pc < prog->len && guard++ < 256) {
-        vm_op_t ins = prog->ops[pc];
-        switch (ins.opcode) {
-        case OP_NOP:
-            pc++;
-            break;
-        case OP_PRESS: {
-            bool changed = false;
-            portENTER_CRITICAL(&s_state_mux);
-            if (!bitmap_get(s_virt_bitmap, ins.arg8)) {
-                bitmap_set(s_virt_bitmap, ins.arg8, true);
-                changed = true;
-            }
-            portEXIT_CRITICAL(&s_state_mux);
-            if (changed) {
-                if (ins.arg8 >= VKEY_MOUSE_LEFT && ins.arg8 <= VKEY_MOUSE_FORWARD) {
-                    sync_virtual_mouse_ble(0, 0, 0, true);
-                } else {
-                    sync_virtual_keyboard_ble(true);
-                }
-            }
-            pc++;
-            break;
-        }
-        case OP_RELEASE: {
-            bool changed = false;
-            portENTER_CRITICAL(&s_state_mux);
-            if (bitmap_get(s_virt_bitmap, ins.arg8)) {
-                bitmap_set(s_virt_bitmap, ins.arg8, false);
-                changed = true;
-            }
-            portEXIT_CRITICAL(&s_state_mux);
-            if (changed) {
-                if (ins.arg8 >= VKEY_MOUSE_LEFT && ins.arg8 <= VKEY_MOUSE_FORWARD) {
-                    sync_virtual_mouse_ble(0, 0, 0, true);
-                } else {
-                    sync_virtual_keyboard_ble(true);
-                }
-            }
-            pc++;
-            break;
-        }
-        case OP_DELAY:
-            if (allow_sleep && ins.arg16 > 0) {
-                vTaskDelay(pdMS_TO_TICKS(ins.arg16));
-            }
-            pc++;
-            break;
-        case OP_JZ_PHYS: {
-            bool down;
-            portENTER_CRITICAL(&s_state_mux);
-            down = bitmap_get(s_phys_bitmap, ins.arg8);
-            portEXIT_CRITICAL(&s_state_mux);
-            pc = down ? (uint8_t)(pc + 1) : (uint8_t)ins.arg16;
-            break;
-        }
-        case OP_JNZ_PHYS: {
-            bool down;
-            portENTER_CRITICAL(&s_state_mux);
-            down = bitmap_get(s_phys_bitmap, ins.arg8);
-            portEXIT_CRITICAL(&s_state_mux);
-            pc = down ? (uint8_t)ins.arg16 : (uint8_t)(pc + 1);
-            break;
-        }
-        case OP_JZ_VIRT: {
-            bool down;
-            portENTER_CRITICAL(&s_state_mux);
-            down = bitmap_get(s_virt_bitmap, ins.arg8);
-            portEXIT_CRITICAL(&s_state_mux);
-            pc = down ? (uint8_t)(pc + 1) : (uint8_t)ins.arg16;
-            break;
-        }
-        case OP_JNZ_VIRT: {
-            bool down;
-            portENTER_CRITICAL(&s_state_mux);
-            down = bitmap_get(s_virt_bitmap, ins.arg8);
-            portEXIT_CRITICAL(&s_state_mux);
-            pc = down ? (uint8_t)ins.arg16 : (uint8_t)(pc + 1);
-            break;
-        }
-        case OP_JMP:
-            pc = (uint8_t)ins.arg16;
-            break;
-        case OP_MOUSE_MOVE: {
-            int8_t dx = (int8_t)ins.arg8;
-            int8_t dy = (int8_t)(uint8_t)ins.arg16;
-            sync_virtual_mouse_ble(dx, dy, 0, true);
-            pc++;
-            break;
-        }
-        case OP_MOUSE_WHEEL: {
-            int8_t w = (int8_t)ins.arg8;
-            sync_virtual_mouse_ble(0, 0, w, true);
-            pc++;
-            break;
-        }
-        default:
-            pc = prog->len;
-            break;
+static void dispatch_vm_prog(uint8_t trigger_key, const vm_prog_t *prog) {
+    if (!prog || prog->len == 0) {
+        return;
+    }
+    if (!prog->has_async) {
+        execute_vm_sync(trigger_key, prog->ops, prog->len);
+    } else if (s_vm_queue) {
+        vm_job_t job;
+        job.stop_all = false;
+        job.trigger_key = trigger_key;
+        job.prog = *prog;
+        if (xQueueSend(s_vm_queue, &job, 0) != pdTRUE) {
+            ESP_LOGW(TAG, "VM queue full, dropping async macro");
         }
     }
 }
 
-static void dispatch_vm_prog(const vm_prog_t *prog) {
-    if (!prog || prog->len == 0) {
+static void stop_all_vm_slots(void) {
+    if (!s_vm_queue) return;
+    vm_job_t job = {0};
+    job.stop_all = true;
+    xQueueSend(s_vm_queue, &job, pdMS_TO_TICKS(50));
+}
+
+static void assign_vm_slot(const vm_job_t *job, TickType_t now) {
+    if (job->stop_all) {
+        memset(s_vm_slots, 0, sizeof(s_vm_slots));
         return;
     }
-    if (!prog->has_delay) {
-        execute_vm_prog(prog, false);
-    } else if (s_vm_queue) {
-        vm_job_t job;
-        job.prog = *prog;
-        if (xQueueSend(s_vm_queue, &job, 0) != pdTRUE) {
-            ESP_LOGW(TAG, "VM queue full, dropping delayed macro");
+    int slot_idx = -1;
+    for (int i = 0; i < MAX_VM_SLOTS; i++) {
+        if (s_vm_slots[i].active && s_vm_slots[i].trigger_key == job->trigger_key) {
+            slot_idx = i;
+            break;
         }
     }
+    if (slot_idx < 0) {
+        for (int i = 0; i < MAX_VM_SLOTS; i++) {
+            if (!s_vm_slots[i].active) {
+                slot_idx = i;
+                break;
+            }
+        }
+    }
+    if (slot_idx < 0) slot_idx = 0;
+    s_vm_slots[slot_idx].active = true;
+    s_vm_slots[slot_idx].trigger_key = job->trigger_key;
+    s_vm_slots[slot_idx].pc = 0;
+    s_vm_slots[slot_idx].wake_tick = now;
+    s_vm_slots[slot_idx].prog = job->prog;
 }
 
 static void script_worker_task(void *arg) {
     (void)arg;
     vm_job_t job;
+    memset(s_vm_slots, 0, sizeof(s_vm_slots));
+
     while (true) {
-        if (xQueueReceive(s_vm_queue, &job, pdMS_TO_TICKS(20)) == pdTRUE) {
-            execute_vm_prog(&job.prog, true);
+        TickType_t now = xTaskGetTickCount();
+        TickType_t wait_ticks = portMAX_DELAY;
+        bool any_active = false;
+
+        for (int i = 0; i < MAX_VM_SLOTS; i++) {
+            if (!s_vm_slots[i].active) continue;
+            any_active = true;
+            if ((int32_t)(now - s_vm_slots[i].wake_tick) >= 0) {
+                wait_ticks = 0;
+                break;
+            } else {
+                TickType_t rem = s_vm_slots[i].wake_tick - now;
+                if (rem < wait_ticks) wait_ticks = rem;
+            }
         }
-        for (uint8_t r = 0; r < s_rules_count; r++) {
-            if (s_script_rules[r].active && s_script_rules[r].on_hold.len > 0) {
-                uint8_t trig = s_script_rules[r].trigger_key;
-                if (trig == VKEY_WHEEL_UP || trig == VKEY_WHEEL_DOWN) continue;
-                bool held = false;
-                portENTER_CRITICAL(&s_state_mux);
-                held = bitmap_get(s_phys_bitmap, trig);
-                portEXIT_CRITICAL(&s_state_mux);
-                if (held) {
-                    execute_vm_prog(&s_script_rules[r].on_hold, true);
+
+        if (xQueueReceive(s_vm_queue, &job, any_active ? wait_ticks : portMAX_DELAY) == pdTRUE) {
+            now = xTaskGetTickCount();
+            assign_vm_slot(&job, now);
+            while (xQueueReceive(s_vm_queue, &job, 0) == pdTRUE) {
+                assign_vm_slot(&job, now);
+            }
+        }
+
+        now = xTaskGetTickCount();
+        for (int i = 0; i < MAX_VM_SLOTS; i++) {
+            vm_slot_t *sl = &s_vm_slots[i];
+            if (!sl->active) continue;
+            if ((int32_t)(now - sl->wake_tick) < 0) continue;
+
+            uint8_t ops_budget = 64;
+            while (sl->active && ops_budget-- > 0) {
+                int32_t res = vm_exec_one_op(sl->prog.ops, sl->prog.len, &sl->pc, sl->trigger_key);
+                if (res < 0 || sl->pc >= sl->prog.len) {
+                    sl->active = false;
+                    break;
+                }
+                if (res > 0) {
+                    TickType_t dt = pdMS_TO_TICKS((uint32_t)res);
+                    if (dt == 0) dt = 1;
+                    sl->wake_tick = xTaskGetTickCount() + dt;
+                    break;
+                }
+                if (ops_budget == 0) {
+                    // Auto-Yield 1 tick กัน Infinite Loop ทำบอร์ดค้าง
+                    sl->wake_tick = xTaskGetTickCount() + 1;
                 }
             }
         }
@@ -927,7 +1633,7 @@ static void process_keyboard_input(uint8_t modifiers, const uint8_t *keys) {
         if (was_down && !now_down) {
             int r_idx = find_script_rule_index((uint8_t)code);
             if (r_idx >= 0) {
-                dispatch_vm_prog(&s_script_rules[r_idx].on_release);
+                dispatch_vm_prog((uint8_t)code, &s_script_rules[r_idx].on_release);
             } else {
                 portENTER_CRITICAL(&s_state_mux);
                 bitmap_set(s_virt_bitmap, (uint8_t)code, false);
@@ -945,7 +1651,7 @@ static void process_keyboard_input(uint8_t modifiers, const uint8_t *keys) {
         if (!was_down && now_down) {
             int r_idx = find_script_rule_index((uint8_t)code);
             if (r_idx >= 0) {
-                dispatch_vm_prog(&s_script_rules[r_idx].on_press);
+                dispatch_vm_prog((uint8_t)code, &s_script_rules[r_idx].on_press);
             } else {
                 portENTER_CRITICAL(&s_state_mux);
                 bitmap_set(s_virt_bitmap, (uint8_t)code, true);
@@ -1131,7 +1837,10 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
     }
 
     key_script_rule_t *staging = (key_script_rule_t *)calloc(MAX_SCRIPT_RULES, sizeof(key_script_rule_t));
-    if (!staging) {
+    vm_symtab_t *staging_sym = (vm_symtab_t *)calloc(1, sizeof(vm_symtab_t));
+    if (!staging || !staging_sym) {
+        free(staging);
+        free(staging_sym);
         cJSON_Delete(root);
         if (err_buf) snprintf(err_buf, err_sz, "Out of memory during compilation");
         return false;
@@ -1154,6 +1863,7 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
         if (!resolve_key_name(key_token, &kcode)) {
             if (err_buf) snprintf(err_buf, err_sz, "Unknown trigger key '%s'", key_token);
             free(staging);
+            free(staging_sym);
             cJSON_Delete(root);
             return false;
         }
@@ -1161,6 +1871,7 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
         if (strlen(j_scr->valuestring) >= MAX_SCRIPT_TEXT_LEN) {
             if (err_buf) snprintf(err_buf, err_sz, "[Key %s] Script exceeds %d bytes", get_key_display_name(kcode), MAX_SCRIPT_TEXT_LEN - 1);
             free(staging);
+            free(staging_sym);
             cJSON_Delete(root);
             return false;
         }
@@ -1183,23 +1894,36 @@ static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t er
         snprintf(rule->script, sizeof(rule->script), "%s", j_scr->valuestring);
 
         char comp_err[128] = {0};
-        if (!compile_keyscript(rule->script, rule, comp_err, sizeof(comp_err))) {
+        if (!compile_keyscript(rule->script, rule, staging_sym, comp_err, sizeof(comp_err))) {
             if (err_buf) snprintf(err_buf, err_sz, "[Key %s] %s", get_key_display_name(kcode), comp_err);
             free(staging);
+            free(staging_sym);
             cJSON_Delete(root);
             return false;
         }
     }
 
+    stop_all_vm_slots();
     portENTER_CRITICAL(&s_state_mux);
     memcpy(s_script_rules, staging, sizeof(s_script_rules));
+    memcpy(&s_symtab, staging_sym, sizeof(vm_symtab_t));
+    memset(s_vm_vars, 0, sizeof(s_vm_vars));
     s_rules_count = valid_count;
     memset(s_virt_bitmap, 0, sizeof(s_virt_bitmap));
     portEXIT_CRITICAL(&s_state_mux);
+
+    // รันบล็อกประกาศค่าเริ่มต้นตัวแปรด้านบนสุด (เช่น i = 0) ของทุกสคริปต์ 1 ครั้ง
+    for (uint8_t r = 0; r < s_rules_count; r++) {
+        if (s_script_rules[r].on_init.len > 0) {
+            execute_vm_sync(s_script_rules[r].trigger_key, s_script_rules[r].on_init.ops, s_script_rules[r].on_init.len);
+        }
+    }
+
     sync_virtual_keyboard_ble(true);
     sync_virtual_mouse_ble(0, 0, 0, true);
 
     free(staging);
+    free(staging_sym);
     cJSON_Delete(root);
     return true;
 }
@@ -1380,6 +2104,55 @@ static esp_err_t get_status_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
+static esp_err_t get_logs_handler(httpd_req_t *req) {
+    uint32_t since = 0;
+    char qbuf[48] = {0};
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+        char val[16] = {0};
+        if (httpd_query_key_value(qbuf, "since", val, sizeof(val)) == ESP_OK) {
+            since = (uint32_t)strtoul(val, NULL, 10);
+        }
+    }
+
+    vm_log_entry_t snap[PRINT_RING_SIZE];
+    uint32_t cur_seq = 0;
+    portENTER_CRITICAL(&s_log_mux);
+    memcpy(snap, s_print_ring, sizeof(snap));
+    cur_seq = s_print_seq;
+    portEXIT_CRITICAL(&s_log_mux);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "last_seq", (double)cur_seq);
+    cJSON *arr = cJSON_AddArrayToObject(root, "logs");
+
+    uint32_t start_seq = (cur_seq > PRINT_RING_SIZE) ? (cur_seq - PRINT_RING_SIZE + 1U) : 1U;
+    if (since >= start_seq) start_seq = since + 1U;
+
+    for (uint32_t seq = start_seq; seq <= cur_seq; seq++) {
+        uint32_t idx = (seq - 1U) % PRINT_RING_SIZE;
+        if (snap[idx].seq != seq) continue;
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddNumberToObject(it, "seq", (double)snap[idx].seq);
+        cJSON_AddNumberToObject(it, "ts", (double)snap[idx].ts_ms);
+        cJSON_AddStringToObject(it, "key", get_key_display_name(snap[idx].key_code));
+        cJSON_AddStringToObject(it, "msg", snap[idx].msg);
+        cJSON_AddItemToArray(arr, it);
+    }
+
+    char *json_str = cJSON_PrintUnformatted(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json_str, strlen(json_str));
+    free(json_str);
+    cJSON_Delete(root);
+    return ESP_OK;
+}
+
+static esp_err_t clear_logs_handler(httpd_req_t *req) {
+    vm_log_clear();
+    httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
 // =========================================================================
 // 6. การจัดการเชื่อมต่อ Wi-Fi Station
 // =========================================================================
@@ -1439,7 +2212,9 @@ void start_web_server(void) {
         httpd_uri_t js_uri     = { .uri = "/app.js",     .method = HTTP_GET,  .handler = get_js_handler,      .user_ctx = NULL };
         httpd_uri_t save_uri   = { .uri = "/api/save",   .method = HTTP_POST, .handler = save_config_handler, .user_ctx = NULL };
         httpd_uri_t get_uri    = { .uri = "/api/get",    .method = HTTP_GET,  .handler = get_config_handler,  .user_ctx = NULL };
-        httpd_uri_t status_uri = { .uri = "/api/status", .method = HTTP_GET,  .handler = get_status_handler,  .user_ctx = NULL };
+        httpd_uri_t status_uri    = { .uri = "/api/status",     .method = HTTP_GET,  .handler = get_status_handler, .user_ctx = NULL };
+        httpd_uri_t logs_uri      = { .uri = "/api/logs",       .method = HTTP_GET,  .handler = get_logs_handler,   .user_ctx = NULL };
+        httpd_uri_t clear_log_uri = { .uri = "/api/logs/clear", .method = HTTP_POST, .handler = clear_logs_handler, .user_ctx = NULL };
 
         httpd_register_uri_handler(server, &index_uri);
         httpd_register_uri_handler(server, &css_uri);
@@ -1447,6 +2222,8 @@ void start_web_server(void) {
         httpd_register_uri_handler(server, &save_uri);
         httpd_register_uri_handler(server, &get_uri);
         httpd_register_uri_handler(server, &status_uri);
+        httpd_register_uri_handler(server, &logs_uri);
+        httpd_register_uri_handler(server, &clear_log_uri);
 
         ESP_LOGI(TAG, "Web Server running on port 80 (Serving embedded web/ assets + REST API)");
     }
@@ -1490,7 +2267,7 @@ static void process_mouse_report(const uint8_t *const data, const size_t length)
             uint8_t vcode = (uint8_t)(VKEY_MOUSE_LEFT + b);
             int r_idx = find_script_rule_index(vcode);
             if (r_idx >= 0) {
-                dispatch_vm_prog(&s_script_rules[r_idx].on_release);
+                dispatch_vm_prog(vcode, &s_script_rules[r_idx].on_release);
             } else {
                 portENTER_CRITICAL(&s_state_mux);
                 bitmap_set(s_virt_bitmap, vcode, false);
@@ -1507,7 +2284,7 @@ static void process_mouse_report(const uint8_t *const data, const size_t length)
             uint8_t vcode = (uint8_t)(VKEY_MOUSE_LEFT + b);
             int r_idx = find_script_rule_index(vcode);
             if (r_idx >= 0) {
-                dispatch_vm_prog(&s_script_rules[r_idx].on_press);
+                dispatch_vm_prog(vcode, &s_script_rules[r_idx].on_press);
             } else {
                 portENTER_CRITICAL(&s_state_mux);
                 bitmap_set(s_virt_bitmap, vcode, true);
@@ -1525,8 +2302,8 @@ static void process_mouse_report(const uint8_t *const data, const size_t length)
             out_wheel = 0;
             int steps = (wheel > 8) ? 8 : (int)wheel;
             for (int s = 0; s < steps; s++) {
-                dispatch_vm_prog(&s_script_rules[r_up].on_press);
-                dispatch_vm_prog(&s_script_rules[r_up].on_release);
+                dispatch_vm_prog(VKEY_WHEEL_UP, &s_script_rules[r_up].on_press);
+                dispatch_vm_prog(VKEY_WHEEL_UP, &s_script_rules[r_up].on_release);
             }
         }
     } else if (wheel < 0) {
@@ -1535,8 +2312,8 @@ static void process_mouse_report(const uint8_t *const data, const size_t length)
             out_wheel = 0;
             int steps = (-wheel > 8) ? 8 : (int)(-wheel);
             for (int s = 0; s < steps; s++) {
-                dispatch_vm_prog(&s_script_rules[r_dn].on_press);
-                dispatch_vm_prog(&s_script_rules[r_dn].on_release);
+                dispatch_vm_prog(VKEY_WHEEL_DOWN, &s_script_rules[r_dn].on_press);
+                dispatch_vm_prog(VKEY_WHEEL_DOWN, &s_script_rules[r_dn].on_release);
             }
         }
     }

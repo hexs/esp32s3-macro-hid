@@ -107,6 +107,20 @@
     </div>
   </div>
 
+  <!-- Live Script Print Console -->
+  <div class="console-panel">
+    <div class="console-hdr">
+      <h3>🖥️ KeyScript Live Console <small style="color:var(--muted);font-weight:500;">(print output)</small></h3>
+      <div class="console-actions">
+        <button id="btnConsoleToggle" onclick="toggleConsolePolling()">⏸️ Pause</button>
+        <button onclick="clearScriptConsole()">🧹 Clear</button>
+      </div>
+    </div>
+    <div id="consoleOutput" class="console-output">
+      <div class="console-empty">ยังไม่มีข้อความจากคำสั่ง print(...) — ลองเขียน print(i) หรือ print("Hello") ในสคริปต์แล้วกดปุ่มดูครับ</div>
+    </div>
+  </div>
+
   <!-- Summary Table of Scripted Keys & Mouse Inputs -->
   <div class="summary-panel">
     <div class="summary-hdr">
@@ -154,6 +168,7 @@
         <select id="pairKeySelect" title="ปุ่มคู่ตรงข้ามสำหรับเทมเพลต"></select>
         <button onclick="applyTemplate('turbo')">รัวปุ่ม/คลิกรัว (Turbo)</button>
         <button onclick="applyTemplate('recoil')">ดึงเมาส์ลดแรงดีด (Anti-Recoil)</button>
+        <button onclick="applyTemplate('counter')">ตัวแปร + while + print</button>
         <button onclick="applyTemplate('combo')">คีย์ลัด (Ctrl+C)</button>
       </div>
       <div class="tpl-bar">
@@ -162,6 +177,7 @@
         <button onclick="insertSelectedKeyName()">＋ แทรกชื่อปุ่ม</button>
         <button onclick="insertSnippet('mouse_move 0 4')">＋ mouse_move</button>
         <button onclick="insertSnippet('mouse_wheel -1')">＋ mouse_wheel</button>
+        <button onclick="insertSnippet('print(i)')">＋ print(i)</button>
       </div>
 
       <div class="editor-wrap">
@@ -175,12 +191,12 @@
       </div>
 
       <div class="cheat">
-        <b>ไวยากรณ์ KeyScript (Keyboard + Mouse):</b>
-        อีเวนต์ <code>on_press:</code>, <code>on_release:</code>, <code>on_hold:</code> |
-        เงื่อนไข <code>if is_virt_down(D):</code>, <code>if is_phys_down(M_Right):</code>, <code>elif ...:</code>, <code>else:</code> (รองรับ <code>not</code>) |
-        คำสั่งปุ่ม <code>press KEY</code>, <code>release KEY</code>, <code>tap KEY [ms]</code>, <code>delay MS</code>, <code>pass</code> |
-        คำสั่งเมาส์ <code>mouse_move DX DY</code> (<code>-127..127</code>), <code>mouse_wheel DELTA</code> (เช่น <code>1</code>=ขึ้น, <code>-1</code>=ลง) |
-        ชื่ออินพุตเมาส์: <code>M_Left</code>, <code>M_Right</code>, <code>M_Middle</code>, <code>M_Back</code>, <code>M_Forward</code>, <code>WheelUp</code>, <code>WheelDown</code>
+        <b>ไวยากรณ์ KeyScript v2 (Keyboard + Mouse):</b>
+        ตัวแปรบนสุด <code>i = 0</code> (แชร์ข้ามปุ่มได้, <code>+ - * / %</code>, <code>+=</code>) |
+        อีเวนต์ <code>on_press:</code>, <code>on_release:</code> |
+        ลูป &amp; เงื่อนไข <code>while is_phys_down(A):</code>, <code>if i &gt; 10:</code>, <code>elif</code>, <code>else:</code>, <code>break</code>, <code>continue</code> (รองรับ <code>not</code>, <code>== != &lt; &lt;= &gt; &gt;=</code>) |
+        คำสั่ง <code>press KEY</code>, <code>release KEY</code>, <code>tap KEY [ms]</code>, <code>delay MS</code>, <code>print(i)</code>, <code>print("msg", i)</code>, <code>pass</code> |
+        เมาส์ <code>mouse_move DX DY</code>, <code>mouse_wheel DELTA</code> (<code>M_Left</code>, <code>M_Right</code>, <code>M_Middle</code>, <code>M_Back</code>, <code>M_Forward</code>, <code>WheelUp</code>, <code>WheelDown</code>)
       </div>
     </div>
     <div class="modal-ftr">

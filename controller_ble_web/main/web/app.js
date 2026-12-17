@@ -1,6 +1,6 @@
 const MAX_RULES = 32;
 const MAX_BYTES = 511;
-const MAX_OPS = 48;
+const MAX_OPS = 64;
 const MAX_NVS_BYTES = 12288;
 
 const MAIN_ROWS = [
@@ -237,12 +237,12 @@ function buildKeyboardDOM(){
 
 function defaultScriptFor(keyName){
   if(keyName === "WheelUp"){
-    return "on_press:\n    mouse_wheel 1\n\non_release:\n    pass\n\non_hold:\n    pass";
+    return "on_press:\n    mouse_wheel 1\n\non_release:\n    pass";
   }
   if(keyName === "WheelDown"){
-    return "on_press:\n    mouse_wheel -1\n\non_release:\n    pass\n\non_hold:\n    pass";
+    return "on_press:\n    mouse_wheel -1\n\non_release:\n    pass";
   }
-  return `on_press:\n    press ${keyName}\n\non_release:\n    release ${keyName}\n\non_hold:\n    pass`;
+  return `on_press:\n    press ${keyName}\n\non_release:\n    release ${keyName}`;
 }
 
 function findRuleByHex(hex){
@@ -349,11 +349,11 @@ function renderSummaryTable(){
 
     let badges = "";
     if(diag.ok){
+      if(diag.counts.init > 0) badges += `<span class="ev-tag">init (${diag.counts.init})</span>`;
       if(diag.counts.press > 0) badges += `<span class="ev-tag">on_press (${diag.counts.press})</span>`;
       if(diag.counts.release > 0) badges += `<span class="ev-tag">on_release (${diag.counts.release})</span>`;
-      if(diag.counts.hold > 0) badges += `<span class="ev-tag">on_hold (${diag.counts.hold})</span>`;
       badges += diag.hasDelay
-        ? `<span class="ev-tag async">⏱️ Async Delay</span>`
+        ? `<span class="ev-tag async">⏱️ Async / While</span>`
         : `<span class="ev-tag fast">⚡ Zero-Latency</span>`;
     } else {
       badges = `<span class="ev-tag" style="border-color:#ff5252;color:#ff8a80;">Syntax Error</span>`;
@@ -653,8 +653,27 @@ function resolveKeyJS(tok){
   return null;
 }
 
+const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const INT_RE = /^-?\d+$/;
+
+function stripCommentJS(line){
+  let inSq = false, inDq = false;
+  for(let i = 0; i < line.length; i++){
+    const ch = line[i];
+    if(ch === "'" && !inDq) inSq = !inSq;
+    else if(ch === '"' && !inSq) inDq = !inDq;
+    else if(!inSq && !inDq){
+      if(ch === "#" || (ch === "/" && line[i + 1] === "/")){
+        return line.slice(0, i);
+      }
+    }
+  }
+  return line;
+}
+
 function parseCondJS(rawCond, lineNo){
   let c = rawCond.trim();
+  if(c.toLowerCase() === "true" || c === "1") return null;
   if(c.toLowerCase().startsWith("not ")){
     c = c.slice(4).trim();
   }
@@ -663,12 +682,80 @@ function parseCondJS(rawCond, lineNo){
   if(cl.startsWith("is_virt_down(") && cl.endsWith(")")) inner = c.slice(13, -1);
   else if(cl.startsWith("is_phys_down(") && cl.endsWith(")")) inner = c.slice(13, -1);
   else if(cl.startsWith("down(") && cl.endsWith(")")) inner = c.slice(5, -1);
-  else if(cl.startsWith("press ")) inner = c.slice(6);
-  else return `บรรทัด ${lineNo}: เงื่อนไข '${rawCond}' ไม่ถูกต้อง (ใช้ is_virt_down(KEY) หรือ is_phys_down(KEY))`;
 
-  if(!resolveKeyJS(inner)){
-    return `บรรทัด ${lineNo}: ไม่รู้จักชื่อปุ่ม '${inner.trim()}'`;
+  if(inner !== null){
+    if(!resolveKeyJS(inner)){
+      return `บรรทัด ${lineNo}: ไม่รู้จักชื่อปุ่ม '${inner.trim()}'`;
+    }
+    return null;
   }
+
+  const cmpOps = ["==", "!=", "<=", ">=", "<", ">"];
+  for(const op of cmpOps){
+    const pos = c.indexOf(op);
+    if(pos !== -1){
+      const lhs = c.slice(0, pos).trim();
+      const rhs = c.slice(pos + op.length).trim();
+      if(!IDENT_RE.test(lhs)) return `บรรทัด ${lineNo}: ชื่อตัวแปร '${lhs}' ไม่ถูกต้อง`;
+      if(!INT_RE.test(rhs) && !IDENT_RE.test(rhs)) return `บรรทัด ${lineNo}: ค่าเปรียบเทียบ '${rhs}' ไม่ถูกต้อง`;
+      return null;
+    }
+  }
+  return `บรรทัด ${lineNo}: เงื่อนไข '${rawCond}' ไม่ถูกต้อง`;
+}
+
+function validateAssignJS(s, lineNo){
+  const cOps = ["+=", "-=", "*=", "/=", "%="];
+  for(const op of cOps){
+    const pos = s.indexOf(op);
+    if(pos !== -1){
+      const lhs = s.slice(0, pos).trim();
+      const rhs = s.slice(pos + 2).trim();
+      if(!IDENT_RE.test(lhs)) return {err:`บรรทัด ${lineNo}: ชื่อตัวแปร '${lhs}' ไม่ถูกต้อง`};
+      if(!INT_RE.test(rhs) && !IDENT_RE.test(rhs)) return {err:`บรรทัด ${lineNo}: ค่า '${rhs}' ไม่ถูกต้อง`};
+      return {ops:1};
+    }
+  }
+  const eq = s.indexOf("=");
+  if(eq === -1 || s[eq + 1] === "=") return {err:`บรรทัด ${lineNo}: รูปแบบการกำหนดค่าไม่ถูกต้อง`};
+  const lhs = s.slice(0, eq).trim();
+  const rhs = s.slice(eq + 1).trim();
+  if(!IDENT_RE.test(lhs)) return {err:`บรรทัด ${lineNo}: ชื่อตัวแปร '${lhs}' ไม่ถูกต้อง`};
+
+  let opIdx = -1;
+  for(let i = 1; i < rhs.length; i++){
+    if("+-*/%".includes(rhs[i])){ opIdx = i; break; }
+  }
+  if(opIdx === -1){
+    if(!INT_RE.test(rhs) && !IDENT_RE.test(rhs)) return {err:`บรรทัด ${lineNo}: ค่า '${rhs}' ไม่ถูกต้อง`};
+    return {ops:1};
+  }
+  const a = rhs.slice(0, opIdx).trim();
+  const b = rhs.slice(opIdx + 1).trim();
+  if((!INT_RE.test(a) && !IDENT_RE.test(a)) || (!INT_RE.test(b) && !IDENT_RE.test(b))){
+    return {err:`บรรทัด ${lineNo}: นิพจน์คณิตศาสตร์ '${rhs}' ไม่ถูกต้อง`};
+  }
+  return {ops:2};
+}
+
+function validatePrintJS(s, lineNo){
+  if(!s.toLowerCase().startsWith("print(") || !s.endsWith(")")) return `บรรทัด ${lineNo}: รูปแบบ print(...) ไม่ถูกต้อง`;
+  const inner = s.slice(6, -1).trim();
+  if(!inner) return null;
+  if(inner.startsWith('"') || inner.startsWith("'")){
+    const q = inner[0];
+    const endq = inner.indexOf(q, 1);
+    if(endq === -1) return `บรรทัด ${lineNo}: ข้อความใน print() ไม่มีเครื่องหมายปิด ${q}`;
+    const rest = inner.slice(endq + 1).trim();
+    if(!rest) return null;
+    if(rest.startsWith(",")){
+      const v = rest.slice(1).trim();
+      if(!IDENT_RE.test(v)) return `บรรทัด ${lineNo}: ตัวแปร '${v}' ใน print() ไม่ถูกต้อง`;
+      return null;
+    }
+    return `บรรทัด ${lineNo}: รูปแบบ print() ไม่ถูกต้อง`;
+  }
+  if(!IDENT_RE.test(inner)) return `บรรทัด ${lineNo}: ตัวแปร '${inner}' ใน print() ไม่ถูกต้อง`;
   return null;
 }
 
@@ -677,19 +764,16 @@ function validateKeyScriptJS(src){
   if(bytes > MAX_BYTES){
     return {ok:false, bytes, err:`ความยาวสคริปต์เกินกำหนด (${bytes} / ${MAX_BYTES} bytes)`};
   }
-  const counts = {press:0, release:0, hold:0};
+  const counts = {init:0, press:0, release:0};
   let hasDelay = false;
   let cur = null;
+  let ignoringLegacyHold = false;
   let stack = [];
   const lines = (src || "").split(/\r?\n/);
 
   for(let idx = 0; idx < lines.length; idx++){
     const lineNo = idx + 1;
-    let line = lines[idx];
-    const hashPos = line.indexOf("#");
-    if(hashPos !== -1) line = line.slice(0, hashPos);
-    const slashPos = line.indexOf("//");
-    if(slashPos !== -1) line = line.slice(0, slashPos);
+    const line = stripCommentJS(lines[idx]);
 
     let indent = 0, i = 0;
     while(i < line.length && (line[i] === " " || line[i] === "\t")){
@@ -701,24 +785,36 @@ function validateKeyScriptJS(src){
 
     if(indent === 0 && s.endsWith(":")){
       const hdr = s.slice(0, -1).trim().toLowerCase();
+      ignoringLegacyHold = false;
       if(hdr === "on_press" || hdr === "press") cur = "press";
       else if(hdr === "on_release" || hdr === "release") cur = "release";
-      else if(hdr === "on_hold" || hdr === "hold") cur = "hold";
-      else if(hdr.startsWith("if press ")) cur = (counts.press === 0) ? "press" : "hold";
-      else if(hdr.startsWith("if release ")) cur = "release";
-      else return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักหัวข้ออีเวนต์ '${s}'`};
+      else if(hdr === "on_hold" || hdr === "hold"){
+        cur = null;
+        ignoringLegacyHold = true;
+      } else {
+        return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักหัวข้ออีเวนต์ '${s}' (ใช้ on_press: หรือ on_release:)`};
+      }
       stack = [];
       continue;
     }
 
+    if(ignoringLegacyHold) continue;
+
     if(!cur){
-      return {ok:false, bytes, err:`บรรทัด ${lineNo}: คำสั่งต้องอยู่ภายในบล็อก on_press:, on_release: หรือ on_hold:`};
+      if(indent === 0 && s.includes("=")){
+        const aRes = validateAssignJS(s, lineNo);
+        if(aRes.err) return {ok:false, bytes, err:aRes.err};
+        counts.init += aRes.ops;
+        if(counts.init > 16) return {ok:false, bytes, err:`บรรทัด ${lineNo}: คำสั่งกำหนดค่าเริ่มต้นด้านบนสุดเกิน 16 ขั้นตอน`};
+        continue;
+      }
+      return {ok:false, bytes, err:`บรรทัด ${lineNo}: คำสั่งต้องอยู่ภายในบล็อก on_press: หรือ on_release: (ด้านบนสุดใส่ได้เฉพาะประกาศตัวแปร เช่น i = 0)`};
     }
 
     const sl = s.toLowerCase();
     if(sl === "else:" || sl === "else"){
       while(stack.length && stack[stack.length - 1].indent > indent) stack.pop();
-      if(!stack.length || stack[stack.length - 1].indent !== indent || stack[stack.length - 1].isElse){
+      if(!stack.length || stack[stack.length - 1].indent !== indent || stack[stack.length - 1].isElse || stack[stack.length - 1].isWhile){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: 'else:' ไม่มี 'if' ที่ย่อหน้าตรงกัน`};
       }
       counts[cur] += 1;
@@ -729,7 +825,7 @@ function validateKeyScriptJS(src){
 
     if(sl.startsWith("elif ") && s.endsWith(":")){
       while(stack.length && stack[stack.length - 1].indent > indent) stack.pop();
-      if(!stack.length || stack[stack.length - 1].indent !== indent || stack[stack.length - 1].isElse || stack.length >= 12){
+      if(!stack.length || stack[stack.length - 1].indent !== indent || stack[stack.length - 1].isElse || stack[stack.length - 1].isWhile || stack.length >= 12){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: 'elif' ไม่มี 'if' ที่ย่อหน้าตรงกัน`};
       }
       const cErr = parseCondJS(s.slice(5, -1), lineNo);
@@ -742,17 +838,53 @@ function validateKeyScriptJS(src){
     while(stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
 
     if(sl.startsWith("if ") && s.endsWith(":")){
-      if(stack.length >= 12) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ซ้อนบล็อก if ลึกเกิน 12 ชั้น`};
+      if(stack.length >= 12) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ซ้อนบล็อกลึกเกิน 12 ชั้น`};
       const cErr = parseCondJS(s.slice(3, -1), lineNo);
       if(cErr) return {ok:false, bytes, err:cErr};
       counts[cur] += 1;
       if(counts[cur] > MAX_OPS) return {ok:false, bytes, err:`บรรทัด ${lineNo}: จำนวนคำสั่งในบล็อกเกิน ${MAX_OPS} ขั้นตอน`};
-      stack.push({indent, isElse:false});
+      stack.push({indent, isElse:false, isWhile:false});
+      continue;
+    }
+
+    if(sl.startsWith("while ") && s.endsWith(":")){
+      if(stack.length >= 12) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ซ้อนบล็อกลึกเกิน 12 ชั้น`};
+      const cErr = parseCondJS(s.slice(6, -1), lineNo);
+      if(cErr) return {ok:false, bytes, err:cErr};
+      counts[cur] += 2;
+      hasDelay = true;
+      if(counts[cur] > MAX_OPS) return {ok:false, bytes, err:`บรรทัด ${lineNo}: จำนวนคำสั่งในบล็อกเกิน ${MAX_OPS} ขั้นตอน`};
+      stack.push({indent, isElse:false, isWhile:true});
+      continue;
+    }
+
+    if(sl === "break" || sl === "continue"){
+      if(!stack.some(f => f.isWhile)){
+        return {ok:false, bytes, err:`บรรทัด ${lineNo}: '${sl}' ต้องอยู่ภายในลูป while เท่านั้น`};
+      }
+      counts[cur] += 1;
+      if(counts[cur] > MAX_OPS) return {ok:false, bytes, err:`บรรทัด ${lineNo}: จำนวนคำสั่งในบล็อกเกิน ${MAX_OPS} ขั้นตอน`};
       continue;
     }
 
     if(sl === "pass"){
       counts[cur] += 1;
+      continue;
+    }
+
+    if(sl.startsWith("print(")){
+      const pErr = validatePrintJS(s, lineNo);
+      if(pErr) return {ok:false, bytes, err:pErr};
+      counts[cur] += 1;
+      if(counts[cur] > MAX_OPS) return {ok:false, bytes, err:`บรรทัด ${lineNo}: จำนวนคำสั่งในบล็อกเกิน ${MAX_OPS} ขั้นตอน`};
+      continue;
+    }
+
+    if(s.includes("=")){
+      const aRes = validateAssignJS(s, lineNo);
+      if(aRes.err) return {ok:false, bytes, err:aRes.err};
+      counts[cur] += aRes.ops;
+      if(counts[cur] > MAX_OPS) return {ok:false, bytes, err:`บรรทัด ${lineNo}: จำนวนคำสั่งในบล็อกเกิน ${MAX_OPS} ขั้นตอน`};
       continue;
     }
 
@@ -795,7 +927,6 @@ function validateKeyScriptJS(src){
     }
   }
 
-  if(counts.hold > 0) hasDelay = true;
   return {ok:true, bytes, counts, hasDelay};
 }
 
@@ -841,7 +972,7 @@ function updateEditorDiagnostics(){
   if(res.ok){
     bar.className = "diag-bar valid";
     document.getElementById("diagMsg").textContent =
-      `✅ ไวยากรณ์ถูกต้อง (press: ${res.counts.press}, release: ${res.counts.release}, hold: ${res.counts.hold} ops)`;
+      `✅ ไวยากรณ์ถูกต้อง (init: ${res.counts.init}, press: ${res.counts.press}, release: ${res.counts.release} ops)`;
   } else {
     bar.className = "diag-bar invalid";
     document.getElementById("diagMsg").textContent = `❌ ${res.err}`;
@@ -907,36 +1038,51 @@ function applyTemplate(kind){
 on_release:
     release ${k}
     if is_phys_down(${opp}):
-        press ${opp}
-
-on_hold:
-    pass`;
+        press ${opp}`;
   } else if(kind === "turbo"){
     const tapTarget = isWheel ? "M_Left" : k;
     editorEl.value =
 `on_press:
-    press ${tapTarget}
+    while is_phys_down(${tapTarget}):
+        press ${tapTarget}
+        delay 15
+        release ${tapTarget}
+        delay 25
 
 on_release:
-    release ${tapTarget}
-
-on_hold:
-    tap ${tapTarget} 15
-    delay 25`;
+    release ${tapTarget}`;
   } else if(kind === "recoil"){
     const holdBtn = isWheel ? "M_Left" : k;
     editorEl.value =
 `# ดึงเมาส์ลงอัตโนมัติขณะกดค้างเมื่อคลิกขวาซูม (M_Right) ค้างอยู่ด้วย
 on_press:
     press ${holdBtn}
+    while is_phys_down(${holdBtn}):
+        if is_phys_down(M_Right):
+            mouse_move 0 3
+        delay 20
 
 on_release:
-    release ${holdBtn}
+    release ${holdBtn}`;
+  } else if(kind === "counter"){
+    const target = isWheel ? "A" : k;
+    editorEl.value =
+`i = 0
 
-on_hold:
-    if is_phys_down(M_Right):
-        mouse_move 0 3
-        delay 20`;
+on_press:
+    i = 0
+    while is_phys_down(${target}):
+        press ${target}
+        delay 10
+        release ${target}
+        delay 10
+        i = i + 1
+        print(i)
+        if i > 10:
+            break
+
+on_release:
+    release ${target}`;
   } else if(kind === "combo"){
     editorEl.value =
 `on_press:
@@ -945,9 +1091,6 @@ on_hold:
     release LCtrl
 
 on_release:
-    pass
-
-on_hold:
     pass`;
   }
   updateEditorDiagnostics();
@@ -1091,8 +1234,60 @@ function pollBoardStatus(){
   .catch(() => {});
 }
 
+/* Live Script Print Console */
+let consoleLastSeq = 0;
+let consolePaused = false;
+let consoleInFlight = false;
+
+function toggleConsolePolling(){
+  consolePaused = !consolePaused;
+  const btn = document.getElementById("btnConsoleToggle");
+  btn.textContent = consolePaused ? "▶️ Resume" : "⏸️ Pause";
+}
+
+function clearScriptConsole(){
+  const out = document.getElementById("consoleOutput");
+  out.innerHTML = `<div class="console-empty">ล้างหน้าจอ Console แล้ว</div>`;
+  fetch("/api/logs/clear", {method:"POST"}).catch(()=>{});
+}
+
+function pollScriptLogs(){
+  if(consolePaused || consoleInFlight || document.hidden) return;
+  consoleInFlight = true;
+  fetch(`/api/logs?since=${consoleLastSeq}`)
+  .then(r => r.json())
+  .then(data => {
+    if(typeof data.last_seq === "number" && data.last_seq < consoleLastSeq){
+      consoleLastSeq = 0;
+    }
+    const logs = Array.isArray(data.logs) ? data.logs : [];
+    if(logs.length){
+      const out = document.getElementById("consoleOutput");
+      const emptyEl = out.querySelector(".console-empty");
+      if(emptyEl) emptyEl.remove();
+      const frag = document.createDocumentFragment();
+      logs.forEach(it => {
+        const row = document.createElement("div");
+        row.className = "console-line";
+        const sec = (Number(it.ts || 0) / 1000).toFixed(3);
+        row.innerHTML = `<span class="console-ts">[${sec}s]</span><span class="console-key">[${escapeHtml(it.key || "?")}]</span><span class="console-msg">${escapeHtml(it.msg || "")}</span>`;
+        frag.appendChild(row);
+        if(it.seq > consoleLastSeq) consoleLastSeq = it.seq;
+      });
+      out.appendChild(frag);
+      while(out.children.length > 200){
+        out.removeChild(out.firstChild);
+      }
+      out.scrollTop = out.scrollHeight;
+    }
+  })
+  .catch(() => {})
+  .finally(() => { consoleInFlight = false; });
+}
+
 buildKeyboardDOM();
 refreshUI();
 loadFromESP(true);
 pollBoardStatus();
 setInterval(pollBoardStatus, 4000);
+setInterval(pollScriptLogs, 250);

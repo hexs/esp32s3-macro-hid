@@ -414,3 +414,26 @@ tr:hover td{background:rgba(255,255,255,0.02);}
   border-color:#2d5a7b;
   color:#80deea;
 }
+
+/* Phase 2: Live Script Print Console */
+.console-panel{
+  margin-top:16px;background:var(--panel);border:1px solid var(--border);
+  border-radius:12px;padding:14px 18px;box-shadow:0 8px 24px rgba(0,0,0,0.3);
+}
+.console-hdr{
+  display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;
+  margin-bottom:10px;
+}
+.console-hdr h3{margin:0;font-size:0.98rem;color:var(--accent);}
+.console-actions{display:flex;gap:8px;}
+.console-actions button{padding:5px 10px;font-size:0.78rem;}
+.console-output{
+  background:#0b0e14;border:1px solid #242b3a;border-radius:8px;
+  padding:10px 12px;height:150px;overflow-y:auto;
+  font-family:Consolas,"Courier New",monospace;font-size:0.82rem;line-height:1.45;
+}
+.console-empty{color:var(--muted);font-style:italic;}
+.console-line{display:flex;gap:10px;padding:1px 0;border-bottom:1px solid rgba(255,255,255,0.03);}
+.console-ts{color:#6e7681;flex:0 0 auto;}
+.console-key{color:#80deea;font-weight:700;flex:0 0 auto;}
+.console-msg{color:#e6edf3;white-space:pre-wrap;word-break:break-word;}
