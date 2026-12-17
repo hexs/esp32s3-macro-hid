@@ -3,15 +3,15 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ESP32-S3 KeyScript Studio (104-Key ANSI)</title>
+<title>ESP32-S3 KeyScript Studio (104-Key ANSI + Gaming Mouse)</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="app">
   <div class="topbar">
     <div class="title-wrap">
-      <h2>⌨️ ESP32-S3 KeyScript Studio — Full-Size ANSI (104 Keys)</h2>
-      <p>คลิกขวาที่ปุ่มเลือก <b>Set Script</b> | ดับเบิลคลิกปุ่มเพื่อแก้ไขด่วน | รองรับ Import/Export โปรไฟล์และ Live Key Tester</p>
+      <h2>⌨️🖱️ ESP32-S3 KeyScript Studio — 104-Key ANSI &amp; Gaming Mouse</h2>
+      <p>คลิกขวาที่ปุ่มคีย์บอร์ดหรือเมาส์เพื่อเลือก <b>Set Script</b> | ดับเบิลคลิกเพื่อแก้ไขด่วน | รองรับสคริปต์ข้ามอุปกรณ์ Keyboard ↔ Mouse</p>
     </div>
     <div class="toolbar">
       <button id="btnLiveTester" class="btn-tester" onclick="toggleLiveTester()">🧪 Live Tester: OFF</button>
@@ -28,7 +28,7 @@
     <div class="strip-left">
       <span class="pill" id="blePill"><span class="dot"></span><span id="bleText">BLE: กำลังเช็ค...</span></span>
       <span class="pill" id="ramPill">RAM: -- KB</span>
-      <span class="pill" id="ruleCountBadge">ปุ่มที่มีสคริปต์: 0 / 24</span>
+      <span class="pill" id="ruleCountBadge">ปุ่มที่มีสคริปต์: 0 / 32</span>
       <span class="pill dirty" id="dirtyBadge" style="display:none;">⚠️ มีการแก้ไขที่ยังไม่บันทึกลงบอร์ด</span>
     </div>
     <div class="strip-right">
@@ -44,7 +44,10 @@
 
   <div id="testerBar" class="tester-bar">
     <div class="tester-readout" id="testerReadout">
-      🟢 <b>โหมดทดสอบปุ่มทำงานอยู่:</b> ลองกดปุ่มบนคีย์บอร์ดของคุณเพื่อเช็คชื่อปุ่มและรหัส HID บนผังด้านล่างได้เลย
+      🟢 <b>โหมดทดสอบทำงานอยู่:</b> กดปุ่มบนคีย์บอร์ด หรือลองคลิกปุ่มเมาส์/หมุนลูกกลิ้งบนกรอบด้านขวาเพื่อดูไฟไฮไลต์และชื่อปุ่มสำหรับเขียนสคริปต์
+    </div>
+    <div id="mouseTestPad" class="mouse-test-pad" title="คลิกซ้าย/ขวา/กลาง/ปุ่มข้าง หรือหมุนลูกกลิ้งในกรอบนี้เพื่อทดสอบเมาส์!">
+      🖱️ วางเมาส์ในกรอบนี้แล้วคลิกหรือหมุนลูกกลิ้งเพื่อทดสอบ
     </div>
     <div style="display:flex;gap:8px;">
       <button id="btnEditLastTested" onclick="editLastTestedKey()" disabled>📝 Set Script ปุ่มที่เพิ่งกด</button>
@@ -52,41 +55,69 @@
     </div>
   </div>
 
-  <div class="kb-scroll">
-    <div class="kb-case">
-      <div class="kb-zone" id="zoneMain"></div>
-      <div class="kb-zone" id="zoneNav"></div>
-      <div class="kb-zone" id="zoneNumpad">
-        <div class="numpad-leds">
-          <div class="led-item"><span class="led-dot"></span><span>ANSI</span></div>
-          <div class="led-item"><span class="led-dot"></span><span>BLE</span></div>
-          <div class="led-item"><span class="led-dot"></span><span>VM</span></div>
+  <div class="device-deck">
+    <div class="kb-scroll">
+      <div class="kb-case">
+        <div class="kb-zone" id="zoneMain"></div>
+        <div class="kb-zone" id="zoneNav"></div>
+        <div class="kb-zone" id="zoneNumpad">
+          <div class="numpad-leds">
+            <div class="led-item"><span class="led-dot"></span><span>ANSI</span></div>
+            <div class="led-item"><span class="led-dot"></span><span>BLE</span></div>
+            <div class="led-item"><span class="led-dot"></span><span>VM</span></div>
+          </div>
+          <div class="numpad-grid" id="gridNumpad"></div>
         </div>
-        <div class="numpad-grid" id="gridNumpad"></div>
+      </div>
+    </div>
+
+    <!-- Interactive 5-Button + Wheel Gaming Mouse -->
+    <div class="mouse-case">
+      <div class="mouse-hdr">
+        <span>🖱️ GAMING MOUSE</span>
+        <small>7 Inputs</small>
+      </div>
+      <div class="mouse-shell">
+        <div class="mouse-side-rail" id="mouseSideRail"></div>
+        <div class="mouse-body">
+          <div class="mouse-top-Plate">
+            <div id="slotMLeft" class="mouse-slot-main"></div>
+            <div class="mouse-wheel-housing">
+              <div id="slotWheelUp" class="mouse-slot-wheel"></div>
+              <div id="slotMMiddle" class="mouse-slot-mid"></div>
+              <div id="slotWheelDown" class="mouse-slot-wheel"></div>
+            </div>
+            <div id="slotMRight" class="mouse-slot-main"></div>
+          </div>
+          <div class="mouse-palm">
+            <div class="mouse-logo">S3</div>
+            <span>Right-Click ปุ่มใดก็ได้<br>เพื่อ Set Script</span>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 
   <div class="inspect-bar">
     <div class="inspect-info" id="inspectText">
-      คลิกซ้ายเลือกปุ่มเพื่อดูสถานะ หรือ <b>คลิกขวาที่ปุ่ม -&gt; Set Script</b> เพื่อเขียนสคริปต์ควบคุม
+      คลิกซ้ายเลือกปุ่มคีย์บอร์ด/เมาส์เพื่อดูสถานะ หรือ <b>คลิกขวาที่ปุ่ม -&gt; Set Script</b> เพื่อเขียนสคริปต์ควบคุม
     </div>
     <div style="display:flex;gap:8px;">
       <button id="btnQuickEdit" onclick="openEditorForSelected()" disabled>📝 Set Script ปุ่มที่เลือก</button>
     </div>
   </div>
 
-  <!-- Summary Table of Scripted Keys -->
+  <!-- Summary Table of Scripted Keys & Mouse Inputs -->
   <div class="summary-panel">
     <div class="summary-hdr">
-      <h3>📋 ตารางสรุปปุ่มที่ตั้งค่า KeyScript ไว้ (<span id="summaryCount">0</span> ปุ่ม)</h3>
-      <input type="text" id="searchFilter" placeholder="🔍 ค้นหาชื่อปุ่ม หรือคำสั่งในสคริปต์..." style="width:280px;" oninput="renderSummaryTable()">
+      <h3>📋 ตารางสรุปปุ่ม Keyboard &amp; Mouse ที่ตั้งค่า KeyScript ไว้ (<span id="summaryCount">0</span> รายการ)</h3>
+      <input type="text" id="searchFilter" placeholder="🔍 ค้นหาชื่อปุ่ม/เมาส์ หรือคำสั่งในสคริปต์..." style="width:290px;" oninput="renderSummaryTable()">
     </div>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th style="width:140px;">ปุ่ม (Key)</th>
+            <th style="width:155px;">ปุ่ม / อินพุต</th>
             <th style="width:240px;">อีเวนต์ &amp; โหมดการทำงาน</th>
             <th>สคริปต์ (KeyScript Preview)</th>
             <th style="width:90px;">ขนาด</th>
@@ -119,15 +150,18 @@
       <div class="tpl-bar">
         <span>เทมเพลตด่วน:</span>
         <button onclick="applyTemplate('default')">ค่าเริ่มต้น (Default)</button>
-        <button onclick="applyTemplate('socd')">สลับปุ่มตรงข้าม (A↔D / W↔S)</button>
+        <button onclick="applyTemplate('socd')">สลับปุ่มตรงข้าม (SOCD)</button>
         <select id="pairKeySelect" title="ปุ่มคู่ตรงข้ามสำหรับเทมเพลต"></select>
-        <button onclick="applyTemplate('turbo')">รัวปุ่มขณะกดค้าง (Turbo)</button>
+        <button onclick="applyTemplate('turbo')">รัวปุ่ม/คลิกรัว (Turbo)</button>
+        <button onclick="applyTemplate('recoil')">ดึงเมาส์ลดแรงดีด (Anti-Recoil)</button>
         <button onclick="applyTemplate('combo')">คีย์ลัด (Ctrl+C)</button>
       </div>
       <div class="tpl-bar">
-        <span>แทรกชื่อปุ่ม:</span>
+        <span>แทรกชื่อปุ่ม/คำสั่งเมาส์:</span>
         <select id="insertKeySelect"></select>
-        <button onclick="insertSelectedKeyName()">＋ แทรกชื่อปุ่มที่เคอร์เซอร์</button>
+        <button onclick="insertSelectedKeyName()">＋ แทรกชื่อปุ่ม</button>
+        <button onclick="insertSnippet('mouse_move 0 4')">＋ mouse_move</button>
+        <button onclick="insertSnippet('mouse_wheel -1')">＋ mouse_wheel</button>
       </div>
 
       <div class="editor-wrap">
@@ -141,9 +175,12 @@
       </div>
 
       <div class="cheat">
-        <b>ไวยากรณ์ KeyScript:</b> อีเวนต์หลัก <code>on_press:</code> (ขอบขาลง), <code>on_release:</code> (ขอบขาขึ้น), <code>on_hold:</code> (กดค้างซ้ำทุก 20ms) |
-        เงื่อนไข <code>if is_virt_down(D):</code> (ปุ่มที่ส่งออกค้างอยู่), <code>if is_phys_down(D):</code> (นิ้วกดปุ่มจริงค้างอยู่), <code>elif ...:</code>, <code>else:</code> (รองรับ <code>not</code>) |
-        คำสั่ง <code>press KEY</code>, <code>release KEY</code>, <code>tap KEY [ms]</code>, <code>delay MS</code>, <code>pass</code>
+        <b>ไวยากรณ์ KeyScript (Keyboard + Mouse):</b>
+        อีเวนต์ <code>on_press:</code>, <code>on_release:</code>, <code>on_hold:</code> |
+        เงื่อนไข <code>if is_virt_down(D):</code>, <code>if is_phys_down(M_Right):</code>, <code>elif ...:</code>, <code>else:</code> (รองรับ <code>not</code>) |
+        คำสั่งปุ่ม <code>press KEY</code>, <code>release KEY</code>, <code>tap KEY [ms]</code>, <code>delay MS</code>, <code>pass</code> |
+        คำสั่งเมาส์ <code>mouse_move DX DY</code> (<code>-127..127</code>), <code>mouse_wheel DELTA</code> (เช่น <code>1</code>=ขึ้น, <code>-1</code>=ลง) |
+        ชื่ออินพุตเมาส์: <code>M_Left</code>, <code>M_Right</code>, <code>M_Middle</code>, <code>M_Back</code>, <code>M_Forward</code>, <code>WheelUp</code>, <code>WheelDown</code>
       </div>
     </div>
     <div class="modal-ftr">

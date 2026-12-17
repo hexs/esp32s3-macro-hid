@@ -1,4 +1,4 @@
-const MAX_RULES = 24;
+const MAX_RULES = 32;
 const MAX_BYTES = 511;
 const MAX_OPS = 48;
 const MAX_NVS_BYTES = 12288;
@@ -61,12 +61,37 @@ const NUMPAD_KEYS = [
   ["62","KP_0","0","Ins",2,1,""], ["63","KP_Dot",".","Del",1,1,""]
 ];
 
+const MOUSE_INPUTS = [
+  {hex:"F0", name:"M_Left",    mainLbl:"L-Click", topLbl:"M1", slot:"slotMLeft",     cls:"accent"},
+  {hex:"F1", name:"M_Right",   mainLbl:"R-Click", topLbl:"M2", slot:"slotMRight",    cls:""},
+  {hex:"F2", name:"M_Middle",  mainLbl:"Mid",     topLbl:"M3", slot:"slotMMiddle",   cls:"mod"},
+  {hex:"F5", name:"WheelUp",   mainLbl:"▲ Up",    topLbl:"",   slot:"slotWheelUp",   cls:"fn2"},
+  {hex:"F6", name:"WheelDown", mainLbl:"▼ Dn",    topLbl:"",   slot:"slotWheelDown", cls:"fn2"},
+  {hex:"F4", name:"M_Forward", mainLbl:"Fwd",     topLbl:"M5", slot:"mouseSideRail", cls:"mod"},
+  {hex:"F3", name:"M_Back",    mainLbl:"Back",    topLbl:"M4", slot:"mouseSideRail", cls:"mod"}
+];
+
+const MOUSE_BUTTON_INDEX_TO_HEX = {
+  0: "F0", // Left
+  1: "F2", // Middle
+  2: "F1", // Right
+  3: "F3", // Back (M4)
+  4: "F4"  // Forward (M5)
+};
+
 const ALIAS_MAP = {
   "l-ctrl":"E0","r-ctrl":"E4","ctrl":"E0",
   "l-shift":"E1","r-shift":"E5","shift":"E1",
   "l-alt":"E2","r-alt":"E6","alt":"E2",
   "l-gui":"E3","r-gui":"E7","win":"E3",
-  "caps":"39","bksp":"2A","return":"28","spacebar":"2C","delete":"4C","insert":"49"
+  "caps":"39","bksp":"2A","return":"28","spacebar":"2C","delete":"4C","insert":"49",
+  "lmb":"F0","mouse1":"F0",
+  "rmb":"F1","mouse2":"F1",
+  "mmb":"F2","mouse3":"F2",
+  "mb4":"F3","mouse4":"F3",
+  "mb5":"F4","mouse5":"F4",
+  "scrollup":"F5","mwu":"F5",
+  "scrolldown":"F6","mwd":"F6"
 };
 
 // Mapping W3C KeyboardEvent.code -> ANSI 104 HID Hex
@@ -192,6 +217,12 @@ function buildKeyboardDOM(){
     npGrid.appendChild(kEl);
   });
 
+  MOUSE_INPUTS.forEach(m => {
+    const kEl = createKeyElement(m.hex, m.name, m.mainLbl, m.topLbl, m.cls);
+    const slotEl = document.getElementById(m.slot);
+    if(slotEl) slotEl.appendChild(kEl);
+  });
+
   Object.entries(ALIAS_MAP).forEach(([alias, hex]) => {
     NAME_TO_HEX[alias] = hex;
   });
@@ -205,6 +236,12 @@ function buildKeyboardDOM(){
 }
 
 function defaultScriptFor(keyName){
+  if(keyName === "WheelUp"){
+    return "on_press:\n    mouse_wheel 1\n\non_release:\n    pass\n\non_hold:\n    pass";
+  }
+  if(keyName === "WheelDown"){
+    return "on_press:\n    mouse_wheel -1\n\non_release:\n    pass\n\non_hold:\n    pass";
+  }
   return `on_press:\n    press ${keyName}\n\non_release:\n    release ${keyName}\n\non_hold:\n    pass`;
 }
 
@@ -323,7 +360,7 @@ function renderSummaryTable(){
     }
 
     html += `<tr>
-      <td><span class="key-chip" onclick="focusAndEditHex('${hex}')">${escapeHtml(kName)} <small style="color:#8b949e;">0x${hex}</small></span></td>
+      <td><span class="key-chip ${hex.startsWith('F') ? 'mouse-chip' : ''}" onclick="focusAndEditHex('${hex}')">${escapeHtml(kName)} <small style="color:#8b949e;">0x${hex}</small></span></td>
       <td>${badges}</td>
       <td><pre class="code-preview">${escapeHtml(r.script || "")}</pre></td>
       <td style="font-family:Consolas,monospace;color:var(--muted);">${bytes} B</td>
@@ -437,6 +474,8 @@ function handleImportFile(ev){
 }
 
 /* Live Key Tester Mode */
+let wheelFlashTimer = null;
+
 function clearAllLiveDown(){
   ALL_KEYS.forEach(k => k.el.classList.remove("live-down"));
 }
@@ -482,7 +521,7 @@ window.addEventListener("keydown", (e) => {
   document.getElementById("btnEditLastTested").disabled = false;
   const hasScr = findRuleByHex(hex) ? "มี Custom Script" : "Default Pass-through";
   document.getElementById("testerReadout").innerHTML =
-    `🟢 <b>กดลง (KEYDOWN):</b> ชื่อปุ่มในสคริปต์ <code>${kObj.name}</code> | HID <code>0x${hex}</code> | Browser Code <code>${e.code}</code> (${hasScr})`;
+    `🟢 <b>กดปุ่มคีย์บอร์ด (KEYDOWN):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code> (${hasScr})`;
 });
 
 window.addEventListener("keyup", (e) => {
@@ -499,8 +538,53 @@ window.addEventListener("keyup", (e) => {
   if(!kObj) return;
   kObj.el.classList.remove("live-down");
   document.getElementById("testerReadout").innerHTML =
-    `⚪ <b>ปล่อยปุ่ม (KEYUP):</b> ชื่อปุ่มในสคริปต์ <code>${kObj.name}</code> | HID <code>0x${hex}</code>`;
+    `⚪ <b>ปล่อยปุ่มคีย์บอร์ด (KEYUP):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code>`;
 });
+
+(function bindMouseTestPad(){
+  const pad = document.getElementById("mouseTestPad");
+  if(!pad) return;
+  pad.addEventListener("contextmenu", (e) => e.preventDefault());
+  pad.addEventListener("mousedown", (e) => {
+    if(!liveTesterOn) return;
+    e.preventDefault();
+    const hex = MOUSE_BUTTON_INDEX_TO_HEX[e.button];
+    const kObj = hex ? HEX_TO_KEY[hex] : null;
+    if(!kObj) return;
+    kObj.el.classList.add("live-down");
+    lastTestedKey = kObj;
+    selectKey(kObj);
+    document.getElementById("btnEditLastTested").disabled = false;
+    const hasScr = findRuleByHex(hex) ? "มี Custom Script" : "Default Pass-through";
+    document.getElementById("testerReadout").innerHTML =
+      `🟢 <b>คลิกเมาส์ (MOUSEDOWN):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code> (${hasScr})`;
+  });
+  window.addEventListener("mouseup", (e) => {
+    if(!liveTesterOn) return;
+    const hex = MOUSE_BUTTON_INDEX_TO_HEX[e.button];
+    const kObj = hex ? HEX_TO_KEY[hex] : null;
+    if(!kObj || !kObj.el.classList.contains("live-down")) return;
+    kObj.el.classList.remove("live-down");
+    document.getElementById("testerReadout").innerHTML =
+      `⚪ <b>ปล่อยคลิกเมาส์ (MOUSEUP):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code>`;
+  });
+  pad.addEventListener("wheel", (e) => {
+    if(!liveTesterOn) return;
+    e.preventDefault();
+    if(e.deltaY === 0) return;
+    const hex = e.deltaY < 0 ? "F5" : "F6";
+    const kObj = HEX_TO_KEY[hex];
+    if(!kObj) return;
+    kObj.el.classList.add("live-down");
+    clearTimeout(wheelFlashTimer);
+    wheelFlashTimer = setTimeout(() => kObj.el.classList.remove("live-down"), 180);
+    lastTestedKey = kObj;
+    selectKey(kObj);
+    document.getElementById("btnEditLastTested").disabled = false;
+    document.getElementById("testerReadout").innerHTML =
+      `🟢 <b>หมุนลูกกลิ้งเมาส์ (WHEEL):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code>`;
+  }, {passive: false});
+})();
 
 /* Context Menu */
 function openCtxMenu(e, kObj){
@@ -690,6 +774,18 @@ function validateKeyScriptJS(src){
       }
       counts[cur] += 1;
       hasDelay = true;
+    } else if(cmd === "mouse_move" && parts.length === 3){
+      const dx = Number(parts[1]), dy = Number(parts[2]);
+      if(!/^-?\d+$/.test(parts[1]) || !/^-?\d+$/.test(parts[2]) || dx < -127 || dx > 127 || dy < -127 || dy > 127){
+        return {ok:false, bytes, err:`บรรทัด ${lineNo}: ค่า mouse_move dx dy ต้องเป็นจำนวนเต็มในช่วง -127..127`};
+      }
+      counts[cur] += 1;
+    } else if(cmd === "mouse_wheel" && parts.length === 2){
+      const w = Number(parts[1]);
+      if(!/^-?\d+$/.test(parts[1]) || w < -127 || w > 127){
+        return {ok:false, bytes, err:`บรรทัด ${lineNo}: ค่า mouse_wheel ต้องเป็นจำนวนเต็มในช่วง -127..127`};
+      }
+      counts[cur] += 1;
     } else {
       return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักคำสั่ง '${s}'`};
     }
@@ -708,7 +804,10 @@ const editorEl = document.getElementById("scriptEditor");
 const lineNumsEl = document.getElementById("lineNums");
 
 function smartDefaultOppKey(name){
-  const pairs = {A:"D", D:"A", W:"S", S:"W", Left:"Right", Right:"Left", Up:"Down", Down:"Up"};
+  const pairs = {
+    A:"D", D:"A", W:"S", S:"W", Left:"Right", Right:"Left", Up:"Down", Down:"Up",
+    M_Left:"M_Right", M_Right:"M_Left", M_Back:"M_Forward", M_Forward:"M_Back"
+  };
   return pairs[name] || (name === "A" ? "D" : "A");
 }
 
@@ -792,6 +891,8 @@ function applyTemplate(kind){
   if(!modalKey) return;
   const k = modalKey.name;
   const opp = document.getElementById("pairKeySelect").value || "D";
+  const isWheel = (k === "WheelUp" || k === "WheelDown");
+
   if(kind === "default"){
     editorEl.value = defaultScriptFor(k);
   } else if(kind === "socd"){
@@ -811,16 +912,31 @@ on_release:
 on_hold:
     pass`;
   } else if(kind === "turbo"){
+    const tapTarget = isWheel ? "M_Left" : k;
     editorEl.value =
 `on_press:
-    press ${k}
+    press ${tapTarget}
 
 on_release:
-    release ${k}
+    release ${tapTarget}
 
 on_hold:
-    tap ${k} 15
+    tap ${tapTarget} 15
     delay 25`;
+  } else if(kind === "recoil"){
+    const holdBtn = isWheel ? "M_Left" : k;
+    editorEl.value =
+`# ดึงเมาส์ลงอัตโนมัติขณะกดค้างเมื่อคลิกขวาซูม (M_Right) ค้างอยู่ด้วย
+on_press:
+    press ${holdBtn}
+
+on_release:
+    release ${holdBtn}
+
+on_hold:
+    if is_phys_down(M_Right):
+        mouse_move 0 3
+        delay 20`;
   } else if(kind === "combo"){
     editorEl.value =
 `on_press:
@@ -837,13 +953,17 @@ on_hold:
   updateEditorDiagnostics();
 }
 
-function insertSelectedKeyName(){
-  const name = document.getElementById("insertKeySelect").value;
+function insertSnippet(text){
   const s = editorEl.selectionStart, end = editorEl.selectionEnd;
-  editorEl.value = editorEl.value.slice(0, s) + name + editorEl.value.slice(end);
-  editorEl.selectionStart = editorEl.selectionEnd = s + name.length;
+  editorEl.value = editorEl.value.slice(0, s) + text + editorEl.value.slice(end);
+  editorEl.selectionStart = editorEl.selectionEnd = s + text.length;
   editorEl.focus();
   updateEditorDiagnostics();
+}
+
+function insertSelectedKeyName(){
+  const name = document.getElementById("insertKeySelect").value;
+  insertSnippet(name);
 }
 
 function upsertRuleInMemory(kObj, scriptText){
