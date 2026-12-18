@@ -2253,36 +2253,261 @@ static void uart_print_task(void *arg) {
     }
 }
 
-static void uart_proto_task(void *arg) {
+// Dual-Mode Binary Fast-Path (0xAA 0x55) + @CMD Text Engine (921600 bps)
+#define BIN_MAGIC_0           0xAA
+#define BIN_MAGIC_1           0x55
+#define BIN_MAX_PAYLOAD       240
+
+#define BIN_OP_MOUSE_MOVE     0x01 // [01][dx_lo][dx_hi][dy_lo][dy_hi] (5B)
+#define BIN_OP_MOUSE_WHEEL    0x02 // [02][wheel_i8]                   (2B)
+#define BIN_OP_MOUSE_MOV_WHL  0x03 // [03][dx_lo][dx_hi][dy_lo][dy_hi][wheel_i8] (6B)
+#define BIN_OP_KEY_PRESS      0x04 // [04][vcode]                      (2B)
+#define BIN_OP_KEY_RELEASE    0x05 // [05][vcode]                      (2B)
+#define BIN_OP_SET_VAR        0x06 // [06][var_idx][b0][b1][b2][b3]    (6B)
+#define BIN_OP_RELEASE_ALL    0x07 // [07]                             (1B)
+
+static QueueHandle_t s_uart_evt_queue = NULL;
+static QueueHandle_t s_uart_cmd_queue = NULL;
+
+static void execute_binary_frame(const uint8_t *payload, uint8_t len) {
+    int32_t sum_dx = 0, sum_dy = 0, sum_wheel = 0;
+    bool kbd_changed = false;
+    bool mouse_btn_changed = false;
+    bool panic_reset = false;
+
+    portENTER_CRITICAL(&s_state_mux);
+    size_t i = 0;
+    while (i < len) {
+        uint8_t op = payload[i++];
+        switch (op) {
+        case BIN_OP_MOUSE_MOVE:
+            if (i + 4 <= len) {
+                int16_t dx = (int16_t)((uint16_t)payload[i] | ((uint16_t)payload[i + 1] << 8));
+                int16_t dy = (int16_t)((uint16_t)payload[i + 2] | ((uint16_t)payload[i + 3] << 8));
+                sum_dx += dx;
+                sum_dy += dy;
+                i += 4;
+            } else { i = len; }
+            break;
+        case BIN_OP_MOUSE_WHEEL:
+            if (i + 1 <= len) {
+                sum_wheel += (int8_t)payload[i++];
+            } else { i = len; }
+            break;
+        case BIN_OP_MOUSE_MOV_WHL:
+            if (i + 5 <= len) {
+                int16_t dx = (int16_t)((uint16_t)payload[i] | ((uint16_t)payload[i + 1] << 8));
+                int16_t dy = (int16_t)((uint16_t)payload[i + 2] | ((uint16_t)payload[i + 3] << 8));
+                int8_t w = (int8_t)payload[i + 4];
+                sum_dx += dx;
+                sum_dy += dy;
+                sum_wheel += w;
+                i += 5;
+            } else { i = len; }
+            break;
+        case BIN_OP_KEY_PRESS:
+            if (i + 1 <= len) {
+                uint8_t kc = payload[i++];
+                if (kc == VKEY_WHEEL_UP) {
+                    sum_wheel += 1;
+                } else if (kc == VKEY_WHEEL_DOWN) {
+                    sum_wheel -= 1;
+                } else if (!bitmap_get(s_virt_bitmap, kc)) {
+                    bitmap_set(s_virt_bitmap, kc, true);
+                    if (kc >= VKEY_MOUSE_LEFT && kc <= VKEY_MOUSE_FORWARD) mouse_btn_changed = true;
+                    else kbd_changed = true;
+                }
+            } else { i = len; }
+            break;
+        case BIN_OP_KEY_RELEASE:
+            if (i + 1 <= len) {
+                uint8_t kc = payload[i++];
+                if (kc != VKEY_WHEEL_UP && kc != VKEY_WHEEL_DOWN && bitmap_get(s_virt_bitmap, kc)) {
+                    bitmap_set(s_virt_bitmap, kc, false);
+                    if (kc >= VKEY_MOUSE_LEFT && kc <= VKEY_MOUSE_FORWARD) mouse_btn_changed = true;
+                    else kbd_changed = true;
+                }
+            } else { i = len; }
+            break;
+        case BIN_OP_SET_VAR:
+            if (i + 5 <= len) {
+                uint8_t vidx = payload[i];
+                uint32_t uval = (uint32_t)payload[i + 1] |
+                                ((uint32_t)payload[i + 2] << 8) |
+                                ((uint32_t)payload[i + 3] << 16) |
+                                ((uint32_t)payload[i + 4] << 24);
+                if (vidx < MAX_VM_VARS) {
+                    s_vm_vars[vidx] = (int32_t)uval;
+                }
+                i += 5;
+            } else { i = len; }
+            break;
+        case BIN_OP_RELEASE_ALL:
+            memset(s_virt_bitmap, 0, sizeof(s_virt_bitmap));
+            s_acc_dx = 0;
+            s_acc_dy = 0;
+            s_acc_wheel = 0;
+            sum_dx = 0;
+            sum_dy = 0;
+            sum_wheel = 0;
+            kbd_changed = true;
+            mouse_btn_changed = true;
+            panic_reset = true;
+            break;
+        default:
+            i = len; // Unknown opcode -> abort remainder of frame safely
+            break;
+        }
+    }
+
+    uint32_t notify_bits = 0;
+    if (sum_dx != 0 || sum_dy != 0 || sum_wheel != 0) {
+        s_acc_dx += sum_dx;
+        s_acc_dy += sum_dy;
+        s_acc_wheel += sum_wheel;
+        notify_bits |= NOTIFY_MOVE_EVENT;
+    }
+    if (mouse_btn_changed || panic_reset) {
+        s_force_mouse_sync = true;
+        notify_bits |= NOTIFY_BTN_IMMEDIATE;
+    }
+    portEXIT_CRITICAL(&s_state_mux);
+
+    if (kbd_changed) {
+        sync_virtual_keyboard_ble(panic_reset);
+    }
+    if (notify_bits && s_ble_mouse_tx_task_handle) {
+        xTaskNotify(s_ble_mouse_tx_task_handle, notify_bits, eSetBits);
+    }
+}
+
+static void uart_cmd_worker_task(void *arg) {
     (void)arg;
+    char *cmd_ptr = NULL;
+    while (true) {
+        if (xQueueReceive(s_uart_cmd_queue, &cmd_ptr, portMAX_DELAY) == pdTRUE && cmd_ptr) {
+            uart_handle_line(cmd_ptr);
+            free(cmd_ptr);
+        }
+    }
+}
+
+typedef enum {
+    RX_MODE_TEXT = 0,
+    RX_MODE_BIN_MAGIC1,
+    RX_MODE_BIN_LEN,
+    RX_MODE_BIN_PAYLOAD,
+    RX_MODE_BIN_CHK
+} uart_rx_state_t;
+
+static void uart_rx_task(void *arg) {
+    (void)arg;
+    uart_event_t event;
+    uint8_t *rx_chunk = (uint8_t *)malloc(1024);
     char *line_buf = (char *)malloc(UART_PROTO_LINE_MAX);
-    uint8_t chunk[256];
+    uint8_t bin_buf[BIN_MAX_PAYLOAD];
+    assert(rx_chunk != NULL && line_buf != NULL);
+
+    uart_rx_state_t state = RX_MODE_TEXT;
+    uint8_t bin_len = 0, bin_pos = 0, bin_xor = 0;
     size_t line_pos = 0;
-    bool overflow = false;
-    assert(line_buf != NULL);
+    bool line_overflow = false;
 
     while (true) {
-        int n = uart_read_bytes(UART_PROTO_PORT, chunk, sizeof(chunk), pdMS_TO_TICKS(50));
-        if (n <= 0) continue;
-        for (int i = 0; i < n; i++) {
-            char c = (char)chunk[i];
-            if (c == '\r') continue;
-            if (c == '\n') {
-                if (!overflow && line_pos > 0) {
-                    line_buf[line_pos] = '\0';
-                    uart_handle_line(line_buf);
-                } else if (overflow) {
-                    uart_send_error_rsp("parse", "UART command line too long");
-                }
-                line_pos = 0;
-                overflow = false;
-            } else if (!overflow) {
-                if (line_pos < UART_PROTO_LINE_MAX - 1) {
-                    line_buf[line_pos++] = c;
-                } else {
-                    overflow = true;
+        if (xQueueReceive(s_uart_evt_queue, &event, portMAX_DELAY) != pdTRUE) continue;
+
+        if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
+            uart_flush_input(UART_PROTO_PORT);
+            xQueueReset(s_uart_evt_queue);
+            state = RX_MODE_TEXT;
+            line_pos = 0;
+            line_overflow = false;
+            continue;
+        }
+        if (event.type != UART_DATA) continue;
+
+        size_t buffered = 0;
+        uart_get_buffered_data_len(UART_PROTO_PORT, &buffered);
+        while (buffered > 0) {
+            size_t to_read = (buffered > 1024) ? 1024 : buffered;
+            int n = uart_read_bytes(UART_PROTO_PORT, rx_chunk, to_read, 0);
+            if (n <= 0) break;
+            buffered -= (size_t)n;
+
+            for (int i = 0; i < n; i++) {
+                uint8_t b = rx_chunk[i];
+                switch (state) {
+                case RX_MODE_TEXT:
+                    if (b == BIN_MAGIC_0 && line_pos == 0) {
+                        state = RX_MODE_BIN_MAGIC1;
+                    } else if (b == '\r') {
+                        // ignore CR
+                    } else if (b == '\n') {
+                        if (!line_overflow && line_pos > 0) {
+                            line_buf[line_pos] = '\0';
+                            if (strncmp(line_buf, "@CMD:", 5) == 0) {
+                                char *copy = strdup(line_buf);
+                                if (copy && xQueueSend(s_uart_cmd_queue, &copy, 0) != pdTRUE) {
+                                    free(copy);
+                                    uart_send_error_rsp("busy", "UART command queue busy");
+                                }
+                            }
+                        } else if (line_overflow) {
+                            uart_send_error_rsp("parse", "UART command line too long");
+                        }
+                        line_pos = 0;
+                        line_overflow = false;
+                    } else if (!line_overflow) {
+                        if (line_pos < UART_PROTO_LINE_MAX - 1) {
+                            line_buf[line_pos++] = (char)b;
+                        } else {
+                            line_overflow = true;
+                        }
+                    }
+                    break;
+
+                case RX_MODE_BIN_MAGIC1:
+                    if (b == BIN_MAGIC_1) {
+                        state = RX_MODE_BIN_LEN;
+                    } else if (b == BIN_MAGIC_0) {
+                        state = RX_MODE_BIN_MAGIC1;
+                    } else {
+                        state = RX_MODE_TEXT;
+                        if (b != '\r' && b != '\n') {
+                            line_buf[0] = (char)b;
+                            line_pos = 1;
+                        }
+                    }
+                    break;
+
+                case RX_MODE_BIN_LEN:
+                    if (b >= 1 && b <= BIN_MAX_PAYLOAD) {
+                        bin_len = b;
+                        bin_pos = 0;
+                        bin_xor = b;
+                        state = RX_MODE_BIN_PAYLOAD;
+                    } else {
+                        state = RX_MODE_TEXT;
+                    }
+                    break;
+
+                case RX_MODE_BIN_PAYLOAD:
+                    bin_buf[bin_pos++] = b;
+                    bin_xor ^= b;
+                    if (bin_pos >= bin_len) {
+                        state = RX_MODE_BIN_CHK;
+                    }
+                    break;
+
+                case RX_MODE_BIN_CHK:
+                    if (b == bin_xor) {
+                        execute_binary_frame(bin_buf, bin_len);
+                    }
+                    state = RX_MODE_TEXT;
+                    break;
                 }
             }
+            uart_get_buffered_data_len(UART_PROTO_PORT, &buffered);
         }
     }
 }
@@ -2290,14 +2515,21 @@ static void uart_proto_task(void *arg) {
 static void init_uart_protocol(void) {
     s_uart_tx_mux = xSemaphoreCreateMutex();
     s_uart_print_queue = xQueueCreate(32, sizeof(vm_log_entry_t));
-    assert(s_uart_tx_mux != NULL && s_uart_print_queue != NULL);
+    s_uart_cmd_queue = xQueueCreate(4, sizeof(char *));
+    assert(s_uart_tx_mux != NULL && s_uart_print_queue != NULL && s_uart_cmd_queue != NULL);
 
-    if (!uart_is_driver_installed(UART_PROTO_PORT)) {
-        ESP_ERROR_CHECK(uart_driver_install(UART_PROTO_PORT, UART_PROTO_RX_BUF, UART_PROTO_TX_BUF, 0, NULL, 0));
+    if (uart_is_driver_installed(UART_PROTO_PORT)) {
+        uart_driver_delete(UART_PROTO_PORT);
     }
-    xTaskCreatePinnedToCore(uart_proto_task, "uart_proto", 6144, NULL, 4, NULL, 0);
+    ESP_ERROR_CHECK(uart_driver_install(UART_PROTO_PORT, UART_PROTO_RX_BUF, UART_PROTO_TX_BUF, 32, &s_uart_evt_queue, 0));
+    uart_set_baudrate(UART_PROTO_PORT, 921600);
+    uart_set_rx_full_threshold(UART_PROTO_PORT, 64);
+    uart_set_rx_timeout(UART_PROTO_PORT, 2);
+
+    xTaskCreatePinnedToCore(uart_rx_task, "uart_rx_fast", 4096, NULL, 18, NULL, 0);
+    xTaskCreatePinnedToCore(uart_cmd_worker_task, "uart_cmd", 6144, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(uart_print_task, "uart_print", 3072, NULL, 4, NULL, 0);
-    ESP_LOGI(TAG, "UART0 Protocol Ready (16KB RX Buffer, @CMD/@RSP/@PRINT on Core 0)");
+    ESP_LOGI(TAG, "UART0 921600 Ready: Binary Fast-Path (0xAA 0x55) + @CMD/@RSP/@PRINT");
 }
 
 // =========================================================================
