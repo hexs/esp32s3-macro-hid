@@ -1193,7 +1193,9 @@ function saveAllToESP(){
     markDirty(false);
     showBanner(`คอมไพล์และบันทึกสคริปต์ทั้ง ${rules.length} ปุ่มลง NVS Flash สำเร็จ!`, false);
     loadFromESP(true);
-    pollBoardStatus();
+    pollBoardStatus(true);
+    consoleIdleStreak = 0;
+    scheduleNextLogPoll(150);
   })
   .catch(err => {
     showBanner("บันทึกลงบอร์ดไม่สำเร็จ: " + err.message, true);
@@ -1214,8 +1216,23 @@ function loadFromESP(silent){
   });
 }
 
-function pollBoardStatus(){
-  fetch("/api/status")
+let statusInFlight = false;
+let statusPollTimer = null;
+
+function scheduleStatusPoll(delayMs){
+  clearTimeout(statusPollTimer);
+  if(document.hidden) return;
+  const nextMs = typeof delayMs === "number"
+    ? delayMs
+    : (document.hasFocus() ? 6000 : 15000);
+  statusPollTimer = setTimeout(() => pollBoardStatus(false), nextMs);
+}
+
+function pollBoardStatus(forceNow = true){
+  if(!forceNow && document.hidden) return;
+  if(statusInFlight) return;
+  statusInFlight = true;
+  fetch("/api/status", {keepalive: true})
   .then(r => r.json())
   .then(st => {
     const blePill = document.getElementById("blePill");
@@ -1231,30 +1248,79 @@ function pollBoardStatus(){
       document.getElementById("ramPill").textContent = `Free RAM: ${(st.free_heap / 1024).toFixed(1)} KB`;
     }
   })
-  .catch(() => {});
+  .catch(() => {})
+  .finally(() => {
+    statusInFlight = false;
+    scheduleStatusPoll();
+  });
 }
 
-/* Live Script Print Console */
+/* Live Script Print Console — Adaptive Radio-Friendly Polling */
 let consoleLastSeq = 0;
 let consolePaused = false;
 let consoleInFlight = false;
+let consolePollTimer = null;
+let consoleIdleStreak = 0;
+
+function hasAnyPrintRule(){
+  return rules.some(r => /\bprint\s*\(/i.test(r.script || ""));
+}
+
+function scheduleNextLogPoll(delayMs){
+  clearTimeout(consolePollTimer);
+  if(consolePaused || document.hidden) return;
+  // หากไม่มีสคริปต์ปุ่มใดใช้คำสั่ง print(...) เลย ให้พักการยิง /api/logs เพื่อคืนคลื่น 2.4GHz ให้เมาส์ BLE 100%
+  if(!hasAnyPrintRule()){
+    consolePollTimer = setTimeout(pollScriptLogs, 3000);
+    return;
+  }
+  let wait = delayMs;
+  if(typeof wait !== "number"){
+    if(!document.hasFocus()){
+      // เมื่อสลับหน้าต่างไปเล่นเกม/ใช้งานโปรแกรมอื่น ผ่อนจังหวะลงไม่ให้กวนเมาส์
+      wait = consoleIdleStreak > 3 ? 2000 : 800;
+    } else if(consoleIdleStreak === 0){
+      wait = 320;
+    } else if(consoleIdleStreak < 6){
+      wait = 750;
+    } else {
+      wait = 1500;
+    }
+  }
+  consolePollTimer = setTimeout(pollScriptLogs, wait);
+}
 
 function toggleConsolePolling(){
   consolePaused = !consolePaused;
   const btn = document.getElementById("btnConsoleToggle");
   btn.textContent = consolePaused ? "▶️ Resume" : "⏸️ Pause";
+  if(!consolePaused){
+    consoleIdleStreak = 0;
+    scheduleNextLogPoll(80);
+  } else {
+    clearTimeout(consolePollTimer);
+  }
 }
 
 function clearScriptConsole(){
   const out = document.getElementById("consoleOutput");
   out.innerHTML = `<div class="console-empty">ล้างหน้าจอ Console แล้ว</div>`;
-  fetch("/api/logs/clear", {method:"POST"}).catch(()=>{});
+  fetch("/api/logs/clear", {method:"POST", keepalive: true}).catch(()=>{});
 }
 
 function pollScriptLogs(){
-  if(consolePaused || consoleInFlight || document.hidden) return;
+  clearTimeout(consolePollTimer);
+  if(consolePaused || document.hidden) return;
+  if(!hasAnyPrintRule()){
+    scheduleNextLogPoll(3000);
+    return;
+  }
+  if(consoleInFlight){
+    scheduleNextLogPoll(500);
+    return;
+  }
   consoleInFlight = true;
-  fetch(`/api/logs?since=${consoleLastSeq}`)
+  fetch(`/api/logs?since=${consoleLastSeq}`, {keepalive: true})
   .then(r => r.json())
   .then(data => {
     if(typeof data.last_seq === "number" && data.last_seq < consoleLastSeq){
@@ -1262,6 +1328,7 @@ function pollScriptLogs(){
     }
     const logs = Array.isArray(data.logs) ? data.logs : [];
     if(logs.length){
+      consoleIdleStreak = 0;
       const out = document.getElementById("consoleOutput");
       const emptyEl = out.querySelector(".console-empty");
       if(emptyEl) emptyEl.remove();
@@ -1279,15 +1346,38 @@ function pollScriptLogs(){
         out.removeChild(out.firstChild);
       }
       out.scrollTop = out.scrollHeight;
+    } else {
+      consoleIdleStreak = Math.min(20, consoleIdleStreak + 1);
     }
   })
-  .catch(() => {})
-  .finally(() => { consoleInFlight = false; });
+  .catch(() => {
+    consoleIdleStreak = Math.min(20, consoleIdleStreak + 2);
+  })
+  .finally(() => {
+    consoleInFlight = false;
+    scheduleNextLogPoll();
+  });
 }
+
+document.addEventListener("visibilitychange", () => {
+  if(!document.hidden){
+    consoleIdleStreak = 0;
+    pollBoardStatus(true);
+    scheduleNextLogPoll(150);
+  } else {
+    clearTimeout(statusPollTimer);
+    clearTimeout(consolePollTimer);
+  }
+});
+
+window.addEventListener("focus", () => {
+  consoleIdleStreak = 0;
+  scheduleStatusPoll(800);
+  scheduleNextLogPoll(200);
+});
 
 buildKeyboardDOM();
 refreshUI();
 loadFromESP(true);
-pollBoardStatus();
-setInterval(pollBoardStatus, 4000);
-setInterval(pollScriptLogs, 250);
+pollBoardStatus(true);
+scheduleNextLogPoll(600);

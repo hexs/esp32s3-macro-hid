@@ -33,6 +33,9 @@
 #include "esp_gatt_defs.h"
 
 #include "esp_hidd.h"
+#if __has_include("esp_coexist.h")
+#include "esp_coexist.h"
+#endif
 
 // เรียกใช้รหัสผ่าน Wi-Fi บ้านจากไฟล์ลับ
 #include "wifi_secrets.h"
@@ -188,7 +191,7 @@ static inline void bitmap_set(uint8_t *bm, uint8_t code, bool val) {
     }
 }
 
-static inline int8_t clamp_int8(int16_t val) {
+static inline int8_t clamp_int8(int32_t val) {
     if (val > 127) return 127;
     if (val < -127) return -127;
     return (int8_t)val;
@@ -1094,7 +1097,16 @@ static EventGroupHandle_t s_wifi_event_group;
 static char s_local_ip[32] = "0.0.0.0";
 
 static esp_hidd_dev_t *s_ble_hid_dev = NULL;
-static bool s_ble_connected = false;
+static volatile bool s_ble_connected = false;
+static esp_bd_addr_t s_peer_bd_addr = {0};
+
+// Zero-Loss Mouse Accumulator & Dedicated BLE TX Task (ป้องกันแพ็กเก็ต USB 1000Hz ล้นคิว BLE)
+static int32_t s_acc_dx = 0;
+static int32_t s_acc_dy = 0;
+static int32_t s_acc_wheel = 0;
+static uint8_t s_last_sent_mouse_btns = 0;
+static bool s_force_mouse_sync = false;
+static TaskHandle_t s_ble_mouse_tx_task_handle = NULL;
 
 #define REPORT_ID_KEYBOARD  1
 #define REPORT_ID_MOUSE     2
@@ -1169,9 +1181,9 @@ static void send_keyboard_report(uint8_t modifiers, const uint8_t *keys) {
     esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_KEYBOARD, report, sizeof(report));
 }
 
-static void send_mouse_report_ble(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+static esp_err_t send_mouse_report_ble(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
     if (!s_ble_connected || !s_ble_hid_dev) {
-        return;
+        return ESP_ERR_INVALID_STATE;
     }
     uint8_t report[4] = {
         (uint8_t)(buttons & 0x1F),
@@ -1179,7 +1191,7 @@ static void send_mouse_report_ble(uint8_t buttons, int8_t dx, int8_t dy, int8_t 
         (uint8_t)dy,
         (uint8_t)wheel
     };
-    esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_MOUSE, report, sizeof(report));
+    return esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_MOUSE, report, sizeof(report));
 }
 
 // สังเคราะห์ Keyboard HID Report 8 ไบต์จาก s_virt_bitmap แล้วส่งออก BLE
@@ -1209,20 +1221,92 @@ static void sync_virtual_keyboard_ble(bool force_send) {
     }
 }
 
-// สังเคราะห์ Mouse HID Report 4 ไบต์ โดยรวมสถานะปุ่มจาก s_virt_bitmap (0xF0..0xF4) เข้ากับการเคลื่อนที่จริง/จำลอง
+// สะสมระยะเมาส์ (Zero-Loss Accumulator) ทั้งจาก USB จริงและจาก KeyScript VM แล้วปลุก ble_mouse_tx_task ส่งออก
 static void sync_virtual_mouse_ble(int16_t dx, int16_t dy, int8_t wheel, bool force_send) {
-    static uint8_t last_buttons = 0;
-    static bool first_run = true;
-
-    uint8_t buttons = 0;
+    bool should_wake = false;
     portENTER_CRITICAL(&s_state_mux);
-    buttons = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
+    s_acc_dx += (int32_t)dx;
+    s_acc_dy += (int32_t)dy;
+    s_acc_wheel += (int32_t)wheel;
+    if (force_send) {
+        s_force_mouse_sync = true;
+    }
+    uint8_t buttons = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
+    if (s_acc_dx != 0 || s_acc_dy != 0 || s_acc_wheel != 0 ||
+        buttons != s_last_sent_mouse_btns || s_force_mouse_sync) {
+        should_wake = true;
+    }
     portEXIT_CRITICAL(&s_state_mux);
 
-    if (force_send || first_run || buttons != last_buttons || dx != 0 || dy != 0 || wheel != 0) {
-        send_mouse_report_ble(buttons, clamp_int8(dx), clamp_int8(dy), wheel);
-        last_buttons = buttons;
-        first_run = false;
+    if (should_wake && s_ble_mouse_tx_task_handle) {
+        xTaskNotifyGive(s_ble_mouse_tx_task_handle);
+    }
+}
+
+// Task ส่งรายงานเมาส์ออกทาง BLE แบบ Paced Low-Latency (~133-142 Hz สอดคล้องกับ BLE Interval 7.5 ms)
+static void ble_mouse_tx_task(void *arg) {
+    (void)arg;
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+
+        while (true) {
+            int8_t send_dx = 0, send_dy = 0, send_wheel = 0;
+            uint8_t btns = 0;
+            bool btn_changed = false;
+            bool force = false;
+
+            portENTER_CRITICAL(&s_state_mux);
+            btns = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
+            if (!s_ble_connected) {
+                s_acc_dx = 0;
+                s_acc_dy = 0;
+                s_acc_wheel = 0;
+                s_last_sent_mouse_btns = btns;
+                s_force_mouse_sync = false;
+                portEXIT_CRITICAL(&s_state_mux);
+                break;
+            }
+
+            btn_changed = (btns != s_last_sent_mouse_btns);
+            force = s_force_mouse_sync;
+            send_dx = clamp_int8(s_acc_dx);
+            send_dy = clamp_int8(s_acc_dy);
+            send_wheel = clamp_int8(s_acc_wheel);
+
+            if (send_dx == 0 && send_dy == 0 && send_wheel == 0 && !btn_changed && !force) {
+                portEXIT_CRITICAL(&s_state_mux);
+                break;
+            }
+
+            s_acc_dx -= send_dx;
+            s_acc_dy -= send_dy;
+            s_acc_wheel -= send_wheel;
+            s_last_sent_mouse_btns = btns;
+            s_force_mouse_sync = false;
+            portEXIT_CRITICAL(&s_state_mux);
+
+            esp_err_t err = send_mouse_report_ble(btns, send_dx, send_dy, send_wheel);
+            if (err != ESP_OK) {
+                if (s_ble_connected) {
+                    // คิว GATT เต็มชั่วคราว -> คืนระยะกลับเข้าตัวสะสม ไม่ให้ระยะเมาส์ตกหล่น!
+                    portENTER_CRITICAL(&s_state_mux);
+                    s_acc_dx += send_dx;
+                    s_acc_dy += send_dy;
+                    s_acc_wheel += send_wheel;
+                    if (btn_changed || force) {
+                        s_force_mouse_sync = true;
+                    }
+                    portEXIT_CRITICAL(&s_state_mux);
+                }
+                vTaskDelay(pdMS_TO_TICKS(4));
+                continue;
+            }
+
+            // หากเป็นการคลิก/ปล่อยปุ่มเมาส์ ให้ส่งทะลุทันที 0ms delay; หากเป็นการขยับล้วนให้ Pacing 7ms พอดีกับ BLE 7.5ms
+            if (!btn_changed) {
+                vTaskDelay(pdMS_TO_TICKS(7));
+            }
+        }
     }
 }
 
@@ -1239,6 +1323,9 @@ static void reset_mouse_states(void) {
     portENTER_CRITICAL(&s_state_mux);
     s_phys_bitmap[VKEY_MOUSE_LEFT >> 3] = 0;
     s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] = 0;
+    s_acc_dx = 0;
+    s_acc_dy = 0;
+    s_acc_wheel = 0;
     portEXIT_CRITICAL(&s_state_mux);
     sync_virtual_mouse_ble(0, 0, 0, true);
 }
@@ -1714,6 +1801,16 @@ static esp_ble_adv_params_t s_ble_adv_params = {
     .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
 
+static void request_fast_ble_conn_interval(const esp_bd_addr_t bd_addr) {
+    esp_ble_conn_update_params_t conn_params = {0};
+    memcpy(conn_params.bda, bd_addr, sizeof(esp_bd_addr_t));
+    conn_params.min_int = 0x06; // 7.5 ms (เร็วสุดของ BLE HID)
+    conn_params.max_int = 0x09; // 11.25 ms
+    conn_params.latency = 0;
+    conn_params.timeout = 400;  // 4.0 s
+    esp_ble_gap_update_conn_params(&conn_params);
+}
+
 static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
     switch (event) {
     case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
@@ -1724,10 +1821,19 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         break;
     case ESP_GAP_BLE_AUTH_CMPL_EVT:
         if (param->ble_security.auth_cmpl.success) {
-            ESP_LOGI(TAG, "BLE Pairing & Auth Success!");
+            memcpy(s_peer_bd_addr, param->ble_security.auth_cmpl.bd_addr, sizeof(esp_bd_addr_t));
+            s_ble_connected = true;
+            ESP_LOGI(TAG, "BLE Pairing & Auth Success! Requesting 7.5ms BLE Connection Interval...");
+            request_fast_ble_conn_interval(s_peer_bd_addr);
         } else {
             ESP_LOGW(TAG, "BLE Auth Failed, reason: 0x%x", param->ble_security.auth_cmpl.fail_reason);
         }
+        break;
+    case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+        ESP_LOGI(TAG, "BLE Conn Interval active: %.2f ms (status=%d, latency=%d)",
+                 param->update_conn_params.conn_int * 1.25f,
+                 param->update_conn_params.status,
+                 param->update_conn_params.latency);
         break;
     default:
         break;
@@ -1747,6 +1853,11 @@ static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, i
         break;
     case ESP_HIDD_DISCONNECT_EVENT:
         s_ble_connected = false;
+        portENTER_CRITICAL(&s_state_mux);
+        s_acc_dx = 0;
+        s_acc_dy = 0;
+        s_acc_wheel = 0;
+        portEXIT_CRITICAL(&s_state_mux);
         ESP_LOGW(TAG, "Bluetooth Disconnected! Restarting Advertising...");
         esp_ble_gap_start_advertising(&s_ble_adv_params);
         break;
@@ -2222,8 +2333,11 @@ void init_wifi(void) {
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
-    // ใช้ WIFI_PS_MIN_MODEM คู่กับ BLE Coexistence เพื่อไม่ให้วิทยุกระชากจังหวะเดียวกับ USB
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    // ปิดโหมดประหยัดพลังงาน Wi-Fi (WIFI_PS_NONE) และตั้ง Coexistence ให้สิทธิ์ BLE HID ก่อนเสมอ ลดอาการเมาส์สะดุดจาก Radio Wakeup Jitter
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    esp_coex_preference_set(ESP_COEX_PREFER_BT);
+#endif
     ESP_LOGI(TAG, "Wi-Fi Station Init complete. Connecting to SSID: %s", WIFI_SSID);
 }
 
@@ -2263,21 +2377,30 @@ void start_web_server(void) {
 static void process_mouse_report(const uint8_t *const data, const size_t length) {
     if (length < 3) return;
 
-    uint8_t buttons = (uint8_t)(data[0] & 0x1F);
+    const uint8_t *p = data;
+    size_t plen = length;
+
+    // ตรวจจับ Report ID นำหน้า (เช่นแพ็กเก็ต Native 16-bit 8 ไบต์ที่ขึ้นต้นด้วย 0x01..0x05)
+    if (length >= 5 && data[0] >= 0x01 && data[0] <= 0x05) {
+        p = &data[1];
+        plen = length - 1;
+    }
+
+    uint8_t buttons = (uint8_t)(p[0] & 0x1F);
     int16_t dx = 0, dy = 0;
     int8_t wheel = 0;
 
-    if (length == 3) {
-        dx = (int8_t)data[1];
-        dy = (int8_t)data[2];
-    } else if (length == 4 || length == 5) {
-        dx = (int8_t)data[1];
-        dy = (int8_t)data[2];
-        wheel = (int8_t)data[3];
-    } else if (length >= 6) {
-        dx = (int16_t)((uint16_t)data[1] | ((uint16_t)data[2] << 8));
-        dy = (int16_t)((uint16_t)data[3] | ((uint16_t)data[4] << 8));
-        wheel = (int8_t)data[5];
+    if (plen == 3) {
+        dx = (int8_t)p[1];
+        dy = (int8_t)p[2];
+    } else if (plen == 4 || plen == 5) {
+        dx = (int8_t)p[1];
+        dy = (int8_t)p[2];
+        wheel = (int8_t)p[3];
+    } else if (plen >= 6) {
+        dx = (int16_t)((uint16_t)p[1] | ((uint16_t)p[2] << 8));
+        dy = (int16_t)((uint16_t)p[3] | ((uint16_t)p[4] << 8));
+        wheel = (int8_t)p[5];
     }
 
     uint8_t prev_buttons = 0;
@@ -2428,11 +2551,12 @@ static void hid_host_device_callback(hid_host_device_handle_t hid_device_handle,
             return;
         }
 
-        if (dev_params.sub_class == HID_SUBCLASS_BOOT_INTERFACE) {
+        // บังคับ Boot Protocol เฉพาะคีย์บอร์ดเท่านั้น! ปล่อยให้เมาส์ทำงานใน Native 16-bit Mode เพื่อความสมูทสูงสุดและไม่ติด Control Timeout
+        if (dev_params.proto == HID_PROTOCOL_KEYBOARD && dev_params.sub_class == HID_SUBCLASS_BOOT_INTERFACE) {
             esp_err_t err = hid_class_request_set_protocol(hid_device_handle, HID_REPORT_PROTOCOL_BOOT);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Set boot protocol skipped (0x%x)", err);
-            } else if (dev_params.proto == HID_PROTOCOL_KEYBOARD) {
+            } else {
                 err = hid_class_request_set_idle(hid_device_handle, 0, 0);
                 if (err != ESP_OK) {
                     ESP_LOGW(TAG, "Set idle skipped (0x%x)", err);
@@ -2480,8 +2604,9 @@ void app_main(void) {
     assert(s_vm_queue != NULL);
     xTaskCreatePinnedToCore(script_worker_task, "script_worker", 4096, NULL, 10, NULL, 0);
 
-    // 1. เริ่มต้น BLE HID (Official esp_hidd)
+    // 1. เริ่มต้น BLE HID (Official esp_hidd) และ Task ส่งเมาส์ความหน่วงต่ำบน Core 0
     init_ble_hid();
+    xTaskCreatePinnedToCore(ble_mouse_tx_task, "ble_mouse_tx", 4096, NULL, 19, &s_ble_mouse_tx_task_handle, 0);
 
     // 2. สร้าง Task ดูแลระบบ USB Host บน Core 1 (แยกขาดจาก Wi-Fi/BLE บน Core 0)
     BaseType_t task_created = xTaskCreatePinnedToCore(
