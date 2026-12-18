@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
+#include "freertos/timers.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -2293,32 +2294,75 @@ static esp_err_t clear_logs_handler(httpd_req_t *req) {
 }
 
 // =========================================================================
-// 6. การจัดการเชื่อมต่อ Wi-Fi Station
+// 6. การจัดการเชื่อมต่อ Wi-Fi Station + Dynamic BLE/Wi-Fi Coexistence
 // =========================================================================
+static TimerHandle_t s_wifi_reconn_timer = NULL;
+static uint8_t s_wifi_retry_streak = 0;
+
+static void wifi_reconn_timer_cb(TimerHandle_t xTimer) {
+    (void)xTimer;
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    // ให้สิทธิ์เสาอากาศ 2.4GHz แก่ Wi-Fi ชั่วคราวระหว่างสแกนหา Channel + WPA2 Handshake
+    esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+#endif
+    esp_wifi_connect();
+}
+
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+        esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+#endif
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGI(TAG, "Wi-Fi disconnected. Reconnecting...");
-        esp_wifi_connect();
+        wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
+        uint8_t reason = disc ? disc->reason : 0;
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+
+        if (s_wifi_retry_streak < 20) {
+            s_wifi_retry_streak++;
+        }
+
+        // หากยังไม่เชื่อมต่อ BLE ให้ต่อใหม่เร็ว (500ms); หากกำลังใช้งานเมาส์ BLE อยู่แล้วและหา Hotspot ไม่เจอ ให้เว้นระยะ (5000ms) เพื่อไม่ให้การสแกน Wi-Fi กวนเมาส์!
+        uint32_t delay_ms = (!s_ble_connected || s_wifi_retry_streak <= 2) ? 500 : 5000;
+        ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u, attempt=%u). Retrying in %lu ms...",
+                 (unsigned)reason, (unsigned)s_wifi_retry_streak, (unsigned long)delay_ms);
+
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+        // ระหว่างรอ Retry ให้คืนเสาอากาศให้เมาส์ BLE เต็มที่
+        if (s_ble_connected && delay_ms >= 2000) {
+            esp_coex_preference_set(ESP_COEX_PREFER_BT);
+        }
+#endif
+        if (s_wifi_reconn_timer) {
+            xTimerChangePeriod(s_wifi_reconn_timer, pdMS_TO_TICKS(delay_ms), 0);
+        } else {
+            esp_wifi_connect();
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
+        s_wifi_retry_streak = 0;
         esp_ip4addr_ntoa(&event->ip_info.ip, s_local_ip, sizeof(s_local_ip));
-        ESP_LOGI(TAG, "Got IP Address: %s", s_local_ip);
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+        // เมื่อได้ IP เรียบร้อยแล้ว สลับเสาอากาศ 2.4GHz ไปให้ความสำคัญกับ BLE HID สูงสุดทันที!
+        esp_coex_preference_set(ESP_COEX_PREFER_BT);
+#endif
+        ESP_LOGI(TAG, ">>> Wi-Fi Connected! Web UI Ready at: http://%s <<<", s_local_ip);
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     }
 }
 
 void init_wifi(void) {
     s_wifi_event_group = xEventGroupCreate();
+    s_wifi_reconn_timer = xTimerCreate("wifi_reconn", pdMS_TO_TICKS(1000), pdFALSE, NULL, wifi_reconn_timer_cb);
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
-    
+
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    
+
     esp_event_handler_instance_t instance_any_id;
     esp_event_handler_instance_t instance_got_ip;
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &instance_any_id));
@@ -2328,17 +2372,21 @@ void init_wifi(void) {
         .sta = {
             .ssid = WIFI_SSID,
             .password = WIFI_PASS,
+            .scan_method = WIFI_ALL_CHANNEL_SCAN,
+            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+            .pmf_cfg = {
+                .capable = true,
+                .required = false,
+            },
         },
     };
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
-    // ปิดโหมดประหยัดพลังงาน Wi-Fi (WIFI_PS_NONE) และตั้ง Coexistence ให้สิทธิ์ BLE HID ก่อนเสมอ ลดอาการเมาส์สะดุดจาก Radio Wakeup Jitter
-    esp_wifi_set_ps(WIFI_PS_NONE);
-#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
-    esp_coex_preference_set(ESP_COEX_PREFER_BT);
-#endif
-    ESP_LOGI(TAG, "Wi-Fi Station Init complete. Connecting to SSID: %s", WIFI_SSID);
+
+    // ESP-IDF Coexistence กำหนดให้ต้องใช้ WIFI_PS_MIN_MODEM เมื่อทำงานร่วมกับ BLE บนเสา 2.4GHz เดียวกัน
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
+    ESP_LOGI(TAG, "Wi-Fi Station Init complete. Connecting to Hotspot SSID: '%s'...", WIFI_SSID);
 }
 
 void start_web_server(void) {
@@ -2604,18 +2652,31 @@ void app_main(void) {
     assert(s_vm_queue != NULL);
     xTaskCreatePinnedToCore(script_worker_task, "script_worker", 4096, NULL, 10, NULL, 0);
 
-    // 1. เริ่มต้น BLE HID (Official esp_hidd) และ Task ส่งเมาส์ความหน่วงต่ำบน Core 0
+    // 1. เริ่มต้น Wi-Fi และรอรับ IP จาก Hotspot ก่อนเปิด BLE 7.5ms (เพื่อให้ WPA2 Handshake + DHCP ไม่ถูก BLE ขัดจังหวะตอนบูต)
+    init_wifi();
+    EventBits_t wifi_bits = xEventGroupWaitBits(
+        s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(7500)
+    );
+    if (!(wifi_bits & WIFI_CONNECTED_BIT)) {
+        ESP_LOGW(TAG, "Wi-Fi Hotspot not ready yet — continuing boot so BLE Mouse/Keyboard works immediately!");
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+        esp_coex_preference_set(ESP_COEX_PREFER_BT);
+#endif
+    }
+    start_web_server();
+
+    // 2. เริ่มต้น BLE HID (Official esp_hidd) และ Task ส่งเมาส์ความหน่วงต่ำบน Core 0
     init_ble_hid();
     xTaskCreatePinnedToCore(ble_mouse_tx_task, "ble_mouse_tx", 4096, NULL, 19, &s_ble_mouse_tx_task_handle, 0);
 
-    // 2. สร้าง Task ดูแลระบบ USB Host บน Core 1 (แยกขาดจาก Wi-Fi/BLE บน Core 0)
+    // 3. สร้าง Task ดูแลระบบ USB Host บน Core 1 (แยกขาดจาก Wi-Fi/BLE บน Core 0)
     BaseType_t task_created = xTaskCreatePinnedToCore(
         usb_lib_task, "usb_events", 4096, xTaskGetCurrentTaskHandle(), 23, NULL, 1
     );
     assert(task_created == pdTRUE);
     ulTaskNotifyTake(false, pdMS_TO_TICKS(1000));
 
-    // 3. ติดตั้ง USB HID Host Driver บน Core 1
+    // 4. ติดตั้ง USB HID Host Driver บน Core 1
     const hid_host_driver_config_t hid_host_driver_config = {
         .create_background_task = true,
         .task_priority = 22,
@@ -2625,11 +2686,6 @@ void app_main(void) {
         .callback_arg = NULL
     };
     ESP_ERROR_CHECK(hid_host_install(&hid_host_driver_config));
-
-    // 4. เริ่มต้น Wi-Fi และ Web Server บน Core 0
-    init_wifi();
-    xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(5000));
-    start_web_server();
 
     // 5. โหลดค่า KeyScript จาก NVS Flash (หากไม่มี ทุกปุ่มจะทำงานเป็น Default Pass-through)
     if (load_rules_from_nvs()) {
