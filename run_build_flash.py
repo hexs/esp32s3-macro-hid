@@ -5,7 +5,8 @@ import sys
 PORT = "COM12"
 # PROJECT_DIR = "controller_ble"
 # PROJECT_DIR = "controller_ble_mouse_test"
-PROJECT_DIR = "controller_ble_web"
+# PROJECT_DIR = "controller_ble_web"
+PROJECT_DIR = "controller_ble_uart"
 IDF_EXPORT_BAT = r"C:\esp\v6.1.1\esp-idf\export.bat"
 IDF_PY313_SCRIPTS = os.path.expanduser(
     r"~\.espressif\python_env\idf6.1_py3.13_env\Scripts"
