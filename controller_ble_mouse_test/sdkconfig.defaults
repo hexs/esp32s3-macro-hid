@@ -1,16 +1,25 @@
-# Target & Flash Size (ESP32-S3 minimum 4MB Flash)
+# Target & Max CPU Clock (240 MHz)
 CONFIG_IDF_TARGET="esp32s3"
-CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
-CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
-# Custom Partition Table (3MB factory app partition)
-CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
-CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+# 1000 Hz FreeRTOS Tick (1ms) เพื่อให้การส่งข้อมูลเมาส์สมูท ไม่หน่วงทีละ 10ms
+CONFIG_FREERTOS_HZ=1000
 
-# Bluetooth (Bluedroid BLE) & Wi-Fi Coexistence
+# Compiler Performance Optimization
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Bluetooth BLE HID (Bluedroid + BLE 4.2 + Auto Service Change Indication)
 CONFIG_BT_ENABLED=y
 CONFIG_BT_BLUEDROID_ENABLED=y
 CONFIG_BT_BLE_ENABLED=y
+CONFIG_BT_GATTS_ENABLE=y
+CONFIG_BT_GATTS_SEND_SERVICE_CHANGE_AUTO=y
 CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
-CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+# ปิด Wi-Fi เพื่อไม่ให้แย่งคลื่น 2.4 GHz กับ BLE ระหว่างทดสอบความสมูทของเมาส์
+CONFIG_ESP_WIFI_ENABLED=n
+
+# Flash & Custom Partition Table
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

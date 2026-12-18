@@ -1,9 +1,13 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-EXTS = {'.c', '.txt', '.yml', '.h', '.py'}
+EXTS = {'.c', '.txt', '.yml', '.h', '.py', '.html', '.css', '.js', '.defaults'}
 SKIP_FILES = {'_pack_project.py', '_apply_update.py'}
-SKIP_DIRS = {'__pycache__', '.venv', '.git', 'build', 'managed_components', 'controller_uart_device', 'controller_uart_host'}
+SKIP_DIRS = {'__pycache__', '.venv', '.git', 'build', 'managed_components',
+             # 'controller_ble',
+             # 'controller_ble_mouse_test',
+             # 'controller_ble_web',
+             'controller_uart_device', 'controller_uart_host'}
 MAX_CHUNK_BYTES = 78_000
 
 
@@ -50,10 +54,10 @@ for p in sorted(ROOT.rglob('*')):
     if any(part in SKIP_DIRS or part.endswith('_detections') for part in p.parts):
         continue
     if (
-        p.is_file()
-        and p.suffix.lower() in EXTS
-        and p.name not in SKIP_FILES
-        and not p.name.startswith('_bundle_')
+            p.is_file()
+            and p.suffix.lower() in EXTS
+            and p.name not in SKIP_FILES
+            and not p.name.startswith('_bundle_')
     ):
         rel = p.relative_to(ROOT).as_posix()
         content = p.read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
