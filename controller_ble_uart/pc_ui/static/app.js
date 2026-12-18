@@ -236,12 +236,8 @@ function buildKeyboardDOM(){
 }
 
 function defaultScriptFor(keyName){
-  if(keyName === "WheelUp"){
-    return "on_press:\n    mouse_wheel 1\n\non_release:\n    pass";
-  }
-  if(keyName === "WheelDown"){
-    return "on_press:\n    mouse_wheel -1\n\non_release:\n    pass";
-  }
+  if(keyName === "WheelUp") return "on_press:\n    mouse_wheel 1";
+  if(keyName === "WheelDown") return "on_press:\n    mouse_wheel -1";
   return `on_press:\n    press ${keyName}\n\non_release:\n    release ${keyName}`;
 }
 
@@ -351,7 +347,6 @@ function renderSummaryTable(){
     if(diag.ok){
       if(diag.counts.init > 0) badges += `<span class="ev-tag">init (${diag.counts.init})</span>`;
       if(diag.counts.press > 0) badges += `<span class="ev-tag">on_press (${diag.counts.press})</span>`;
-      if(diag.counts.hold > 0) badges += `<span class="ev-tag async">on_hold (${diag.counts.hold})</span>`;
       if(diag.counts.release > 0) badges += `<span class="ev-tag">on_release (${diag.counts.release})</span>`;
       badges += diag.hasDelay
         ? `<span class="ev-tag async">⏱️ Async / While</span>`
@@ -740,23 +735,21 @@ function validateAssignJS(s, lineNo){
 }
 
 function validatePrintJS(s, lineNo){
-  if(!s.toLowerCase().startsWith("print(") || !s.endsWith(")")) return `บรรทัด ${lineNo}: รูปแบบ print(...) ไม่ถูกต้อง`;
-  const inner = s.slice(6, -1).trim();
+  if(!/^print(\s|$)/i.test(s)) return `บรรทัด ${lineNo}: รูปแบบ print ไม่ถูกต้อง`;
+  const inner = s.slice(5).trim();
   if(!inner) return null;
   if(inner.startsWith('"') || inner.startsWith("'")){
     const q = inner[0];
     const endq = inner.indexOf(q, 1);
-    if(endq === -1) return `บรรทัด ${lineNo}: ข้อความใน print() ไม่มีเครื่องหมายปิด ${q}`;
-    const rest = inner.slice(endq + 1).trim();
+    if(endq === -1) return `บรรทัด ${lineNo}: ข้อความใน print ไม่มีเครื่องหมายปิด ${q}`;
+    const after = inner.slice(endq + 1);
+    if(after && !/^\s/.test(after)) return `บรรทัด ${lineNo}: ต้องเว้นวรรคหลังข้อความใน print`;
+    const rest = after.trim();
     if(!rest) return null;
-    if(rest.startsWith(",")){
-      const v = rest.slice(1).trim();
-      if(!IDENT_RE.test(v)) return `บรรทัด ${lineNo}: ตัวแปร '${v}' ใน print() ไม่ถูกต้อง`;
-      return null;
-    }
-    return `บรรทัด ${lineNo}: รูปแบบ print() ไม่ถูกต้อง`;
+    if(!IDENT_RE.test(rest)) return `บรรทัด ${lineNo}: ตัวแปร '${rest}' ใน print ไม่ถูกต้อง (ห้ามใส่ลูกน้ำ ,)`;
+    return null;
   }
-  if(!IDENT_RE.test(inner)) return `บรรทัด ${lineNo}: ตัวแปร '${inner}' ใน print() ไม่ถูกต้อง`;
+  if(!IDENT_RE.test(inner)) return `บรรทัด ${lineNo}: ตัวแปร '${inner}' ใน print ไม่ถูกต้อง (ไม่ต้องใส่วงเล็บ)`;
   return null;
 }
 
@@ -765,10 +758,9 @@ function validateKeyScriptJS(src){
   if(bytes > MAX_BYTES){
     return {ok:false, bytes, err:`ความยาวสคริปต์เกินกำหนด (${bytes} / ${MAX_BYTES} bytes)`};
   }
-  const counts = {init:0, press:0, hold:0, release:0};
+  const counts = {init:0, press:0, release:0};
   let hasDelay = false;
   let cur = null;
-  let ignoringLegacyHold = false;
   let stack = [];
   const lines = (src || "").split(/\r?\n/);
 
@@ -786,20 +778,14 @@ function validateKeyScriptJS(src){
 
     if(indent === 0 && s.endsWith(":")){
       const hdr = s.slice(0, -1).trim().toLowerCase();
-      ignoringLegacyHold = false;
       if(hdr === "on_press" || hdr === "press") cur = "press";
       else if(hdr === "on_release" || hdr === "release") cur = "release";
-      else if(hdr === "on_hold" || hdr === "hold"){
-        cur = "hold";
-        hasDelay = true;
-      } else {
-        return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักหัวข้ออีเวนต์ '${s}' (ใช้ on_press: หรือ on_release:)`};
+      else {
+        return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักหัวข้ออีเวนต์ '${s}' (ใช้ได้เฉพาะ on_press: หรือ on_release:)`};
       }
       stack = [];
       continue;
     }
-
-    if(ignoringLegacyHold) continue;
 
     if(!cur){
       if(indent === 0 && s.includes("=")){
@@ -868,12 +854,7 @@ function validateKeyScriptJS(src){
       continue;
     }
 
-    if(sl === "pass"){
-      counts[cur] += 1;
-      continue;
-    }
-
-    if(sl.startsWith("print(")){
+    if(/^print(\s|$)/i.test(sl)){
       const pErr = validatePrintJS(s, lineNo);
       if(pErr) return {ok:false, bytes, err:pErr};
       counts[cur] += 1;
@@ -894,13 +875,6 @@ function validateKeyScriptJS(src){
     if((cmd === "press" || cmd === "release") && parts.length === 2){
       if(!resolveKeyJS(parts[1])) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักชื่อปุ่ม '${parts[1]}'`};
       counts[cur] += 1;
-    } else if(cmd === "tap" && (parts.length === 2 || parts.length === 3)){
-      if(!resolveKeyJS(parts[1])) return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักชื่อปุ่ม '${parts[1]}'`};
-      if(parts.length === 3 && (!/^\d+$/.test(parts[2]) || parseInt(parts[2],10) <= 0)){
-        return {ok:false, bytes, err:`บรรทัด ${lineNo}: เวลาของ tap ต้องเป็นตัวเลขจำนวนเต็มบวก (ms)`};
-      }
-      counts[cur] += 3;
-      hasDelay = true;
     } else if((cmd === "delay" || cmd === "wait" || cmd === "sleep") && parts.length === 2){
       if(!/^\d+$/.test(parts[1]) || parseInt(parts[1],10) > 10000){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: ค่า delay ต้องอยู่ระหว่าง 0..10000 ms`};
@@ -1078,7 +1052,7 @@ on_press:
         release ${target}
         delay 10
         i = i + 1
-        print(i)
+        print "count:" i
         if i > 10:
             break
 
@@ -1088,11 +1062,10 @@ on_release:
     editorEl.value =
 `on_press:
     press LCtrl
-    tap C 15
-    release LCtrl
-
-on_release:
-    pass`;
+    press C
+    delay 15
+    release C
+    release LCtrl`;
   }
   updateEditorDiagnostics();
 }
@@ -1264,7 +1237,7 @@ let consolePollTimer = null;
 let consoleIdleStreak = 0;
 
 function hasAnyPrintRule(){
-  return rules.some(r => /\bprint\s*\(/i.test(r.script || ""));
+  return rules.some(r => /(^|\s)print(\s|$)/im.test(r.script || ""));
 }
 
 function scheduleNextLogPoll(delayMs){

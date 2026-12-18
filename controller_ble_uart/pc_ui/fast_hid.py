@@ -1,0 +1,170 @@
+"""
+ESP32-S3 Binary Fast-Path HID SDK (921600 bps, Zero-ACK Fire-and-Forget)
+Frame Format: [0xAA][0x55][LEN][PAYLOAD...][XOR_CHK]  where XOR_CHK = LEN ^ payload[0] ^ ...
+"""
+import struct
+import time
+import urllib.request
+import json
+import serial
+
+BAUDRATE = 921600
+
+# Sub-Opcodes
+OP_MOUSE_MOVE    = 0x01  # <Bhh  (5B)
+OP_MOUSE_WHEEL   = 0x02  # <Bb   (2B)
+OP_MOUSE_MOV_WHL = 0x03  # <Bhhb (6B)
+OP_KEY_PRESS     = 0x04  # <BB   (2B)
+OP_KEY_RELEASE   = 0x05  # <BB   (2B)
+OP_SET_VAR       = 0x06  # <BBi  (6B)
+OP_RELEASE_ALL   = 0x07  # <B    (1B)
+
+# Common HID / Virtual Key Codes
+KEY = {
+    "A": 0x04, "B": 0x05, "C": 0x06, "D": 0x07, "E": 0x08, "F": 0x09, "G": 0x0A,
+    "H": 0x0B, "I": 0x0C, "J": 0x0D, "K": 0x0E, "L": 0x0F, "M": 0x10, "N": 0x11,
+    "O": 0x12, "P": 0x13, "Q": 0x14, "R": 0x15, "S": 0x16, "T": 0x17, "U": 0x18,
+    "V": 0x19, "W": 0x1A, "X": 0x1B, "Y": 0x1C, "Z": 0x1D,
+    "1": 0x1E, "2": 0x1F, "3": 0x20, "4": 0x21, "5": 0x22,
+    "6": 0x23, "7": 0x24, "8": 0x25, "9": 0x26, "0": 0x27,
+    "ENTER": 0x28, "ESC": 0x29, "BACKSPACE": 0x2A, "TAB": 0x2B, "SPACE": 0x2C,
+    "F1": 0x3A, "F2": 0x3B, "F3": 0x3C, "F4": 0x3D, "F5": 0x3E, "F6": 0x3F,
+    "F7": 0x40, "F8": 0x41, "F9": 0x42, "F10": 0x43, "F11": 0x44, "F12": 0x45,
+    "RIGHT": 0x4F, "LEFT": 0x50, "DOWN": 0x51, "UP": 0x52,
+    "LCTRL": 0xE0, "LSHIFT": 0xE1, "LALT": 0xE2, "LWIN": 0xE3,
+    "RCTRL": 0xE4, "RSHIFT": 0xE5, "RALT": 0xE6, "RWIN": 0xE7,
+    "M_LEFT": 0xF0, "M_RIGHT": 0xF1, "M_MIDDLE": 0xF2, "M_BACK": 0xF3, "M_FORWARD": 0xF4,
+    "WHEEL_UP": 0xF5, "WHEEL_DOWN": 0xF6,
+}
+
+
+def resolve_code(key) -> int:
+    if isinstance(key, int):
+        return key & 0xFF
+    s = str(key).strip().upper()
+    if s in KEY:
+        return KEY[s]
+    if s.startswith("0X"):
+        return int(s, 16) & 0xFF
+    return int(s, 16) & 0xFF
+
+
+def build_frame(payload: bytes) -> bytes:
+    n = len(payload)
+    if n < 1 or n > 240:
+        raise ValueError(f"Binary payload length must be 1..240 bytes (got {n})")
+    chk = n
+    for b in payload:
+        chk ^= b
+    return bytes((0xAA, 0x55, n)) + payload + bytes((chk,))
+
+
+class BatchBuilder:
+    def __init__(self, sender_fn=None):
+        self._buf = bytearray()
+        self._sender = sender_fn
+
+    def move(self, dx: int, dy: int):
+        dx = max(-32768, min(32767, int(dx)))
+        dy = max(-32768, min(32767, int(dy)))
+        self._buf += struct.pack("<Bhh", OP_MOUSE_MOVE, dx, dy)
+        return self
+
+    def wheel(self, delta: int):
+        delta = max(-127, min(127, int(delta)))
+        self._buf += struct.pack("<Bb", OP_MOUSE_WHEEL, delta)
+        return self
+
+    def move_wheel(self, dx: int, dy: int, wheel: int):
+        dx = max(-32768, min(32767, int(dx)))
+        dy = max(-32768, min(32767, int(dy)))
+        wheel = max(-127, min(127, int(wheel)))
+        self._buf += struct.pack("<Bhhb", OP_MOUSE_MOV_WHL, dx, dy, wheel)
+        return self
+
+    def press(self, key):
+        self._buf += struct.pack("<BB", OP_KEY_PRESS, resolve_code(key))
+        return self
+
+    def release(self, key):
+        self._buf += struct.pack("<BB", OP_KEY_RELEASE, resolve_code(key))
+        return self
+
+    def set_var(self, var_idx: int, val: int):
+        self._buf += struct.pack("<BBi", OP_SET_VAR, var_idx & 0x1F, int(val))
+        return self
+
+    def release_all(self):
+        self._buf += struct.pack("<B", OP_RELEASE_ALL)
+        return self
+
+    def to_frame(self) -> bytes:
+        return build_frame(bytes(self._buf))
+
+    def send(self):
+        frame = self.to_frame()
+        self._buf.clear()
+        if self._sender:
+            self._sender(frame)
+        return frame
+
+
+class FastHIDClient:
+    """Direct COM Port Client (<0.2ms latency) or Shared Flask HTTP Mode"""
+
+    def __init__(self, port: str = None, baudrate: int = BAUDRATE, flask_url: str = None):
+        self.ser = None
+        self.flask_url = flask_url.rstrip("/") if flask_url else None
+        if port:
+            ser = serial.Serial()
+            ser.port = port
+            ser.baudrate = baudrate
+            ser.write_timeout = 0.5
+            ser.dtr = False
+            ser.rts = False
+            ser.open()
+            self.ser = ser
+
+    def close(self):
+        if self.ser and self.ser.is_open:
+            self.ser.close()
+
+    def send_frame(self, frame: bytes):
+        if self.ser:
+            self.ser.write(frame)
+        elif self.flask_url:
+            req = urllib.request.Request(
+                f"{self.flask_url}/api/fast",
+                data=json.dumps({"hex": frame.hex()}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=1.0).read()
+        else:
+            raise RuntimeError("No serial port or flask_url configured")
+
+    def batch(self) -> BatchBuilder:
+        return BatchBuilder(self.send_frame)
+
+    def move(self, dx: int, dy: int):
+        self.batch().move(dx, dy).send()
+
+    def wheel(self, delta: int):
+        self.batch().wheel(delta).send()
+
+    def press(self, key):
+        self.batch().press(key).send()
+
+    def release(self, key):
+        self.batch().release(key).send()
+
+    def click(self, key="M_LEFT", hold_sec: float = 0.012):
+        self.press(key)
+        time.sleep(hold_sec)
+        self.release(key)
+
+    def set_var(self, var_idx: int, val: int):
+        self.batch().set_var(var_idx, val).send()
+
+    def release_all(self):
+        self.batch().release_all().send()

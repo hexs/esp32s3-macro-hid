@@ -124,7 +124,7 @@
       </div>
     </div>
     <div id="consoleOutput" class="console-output">
-      <div class="console-empty">ยังไม่มีข้อความจากคำสั่ง print(...) — ลองเขียน print(i) หรือ print("Hello") ในสคริปต์แล้วกดปุ่มดูครับ</div>
+      <div class="console-empty">ยังไม่มีข้อความจากคำสั่ง print — ลองเขียน print i หรือ print "Hello" i ในสคริปต์แล้วกดปุ่มดูครับ</div>
     </div>
   </div>
 
@@ -184,7 +184,7 @@
         <button onclick="insertSelectedKeyName()">＋ แทรกชื่อปุ่ม</button>
         <button onclick="insertSnippet('mouse_move 0 4')">＋ mouse_move</button>
         <button onclick="insertSnippet('mouse_wheel -1')">＋ mouse_wheel</button>
-        <button onclick="insertSnippet('print(i)')">＋ print(i)</button>
+        <button onclick="insertSnippet('print \"val:\" i')">＋ print "val:" i</button>
       </div>
 
       <div class="editor-wrap">
@@ -198,11 +198,11 @@
       </div>
 
       <div class="cheat">
-        <b>ไวยากรณ์ KeyScript v2 (Keyboard + Mouse):</b>
+        <b>ไวยากรณ์ Slim KeyScript v2 (Pure RISC — Keyboard + Mouse):</b>
         ตัวแปรบนสุด <code>i = 0</code> (แชร์ข้ามปุ่มได้, <code>+ - * / %</code>, <code>+=</code>) |
-        อีเวนต์ <code>on_press:</code>, <code>on_hold:</code>, <code>on_release:</code> |
+        อีเวนต์ <code>on_press:</code>, <code>on_release:</code> |
         ลูป &amp; เงื่อนไข <code>while is_phys_down(A):</code>, <code>if i &gt; 10:</code>, <code>elif</code>, <code>else:</code>, <code>break</code>, <code>continue</code> (รองรับ <code>not</code>, <code>== != &lt; &lt;= &gt; &gt;=</code>) |
-        คำสั่ง <code>press KEY</code>, <code>release KEY</code>, <code>tap KEY [ms]</code>, <code>delay MS</code>, <code>print(i)</code>, <code>print("msg", i)</code>, <code>pass</code> |
+        คำสั่ง <code>press KEY</code>, <code>release KEY</code>, <code>delay MS</code>, <code>print i</code>, <code>print "msg" i</code> |
         เมาส์ <code>mouse_move DX DY</code>, <code>mouse_wheel DELTA</code> (<code>M_Left</code>, <code>M_Right</code>, <code>M_Middle</code>, <code>M_Back</code>, <code>M_Forward</code>, <code>WheelUp</code>, <code>WheelDown</code>)
       </div>
     </div>

@@ -14,7 +14,7 @@ from serial.tools import list_ports
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-BAUDRATE = 115200
+BAUDRATE = 921600
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="")
 
@@ -136,6 +136,12 @@ class SerialBridge:
             except queue.Empty as exc:
                 raise TimeoutError(f"ESP32-S3 did not reply to '@CMD:{cmd_line.split()[0]}'") from exc
 
+    def send_raw_bytes(self, raw_bytes: bytes):
+        with self.lock:
+            if not self.ser or not self.ser.is_open:
+                raise RuntimeError('Serial port is not connected')
+            self.ser.write(raw_bytes)
+
     def get_logs_since(self, since: int):
         with self.lock:
             logs = [it for it in self.print_logs if int(it.get("seq", 0)) > since]
@@ -222,6 +228,19 @@ def api_status():
     except Exception as exc:
         return jsonify(
             {"serial_connected": True, "ble_connected": False, "port": bridge.port_name, "err": str(exc)}), 504
+
+
+@app.route("/api/fast", methods=["POST"])
+def api_fast():
+    if not bridge.is_connected():
+        return jsonify({"ok": False, "err": "Serial port not connected"}), 503
+    data = request.get_json(silent=True) or {}
+    try:
+        raw = bytes.fromhex((data.get("hex") or "").strip())
+        bridge.send_raw_bytes(raw)
+        return jsonify({"ok": True, "len": len(raw)})
+    except Exception as exc:
+        return jsonify({"ok": False, "err": str(exc)}), 400
 
 
 @app.route("/api/logs", methods=["GET"])
