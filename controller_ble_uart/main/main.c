@@ -119,7 +119,6 @@ typedef struct {
     bool active;
     vm_init_prog_t on_init;
     vm_prog_t on_press;
-    vm_prog_t on_hold;
     vm_prog_t on_release;
     char script[MAX_SCRIPT_TEXT_LEN];
 } key_script_rule_t;
@@ -647,14 +646,12 @@ static bool parse_assignment_stmt(const char *stmt, vm_symtab_t *sym, vm_op_t *o
 }
 
 static bool parse_print_stmt(const char *s, vm_symtab_t *sym, vm_op_t *out_op, int line_no, char *err_buf, size_t err_sz) {
-    size_t slen = strlen(s);
-    if (slen < 7 || strncasecmp(s, "print(", 6) != 0 || s[slen - 1] != ')') return false;
+    if (strncasecmp(s, "print", 5) != 0 || (s[5] != '\0' && !isspace((unsigned char)s[5]))) {
+        return false;
+    }
 
     char inner[128];
-    size_t ilen = slen - 7;
-    if (ilen >= sizeof(inner)) ilen = sizeof(inner) - 1;
-    memcpy(inner, s + 6, ilen);
-    inner[ilen] = '\0';
+    snprintf(inner, sizeof(inner), "%s", s + 5);
     trim_inplace(inner);
 
     if (inner[0] == '\0') {
@@ -671,7 +668,7 @@ static bool parse_print_stmt(const char *s, vm_symtab_t *sym, vm_op_t *out_op, i
         char q = inner[0];
         char *endq = strchr(inner + 1, q);
         if (!endq) {
-            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unterminated string in print()", line_no);
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unterminated string in print", line_no);
             return false;
         }
         *endq = '\0';
@@ -681,29 +678,27 @@ static bool parse_print_stmt(const char *s, vm_symtab_t *sym, vm_op_t *out_op, i
             return false;
         }
         char *rest = endq + 1;
+        if (*rest != '\0' && !isspace((unsigned char)*rest)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Space required after string in print", line_no);
+            return false;
+        }
         trim_inplace(rest);
         if (rest[0] == '\0') {
             *out_op = (vm_op_t){OP_PRINT_STR, sidx, 0, 0};
             return true;
         }
-        if (rest[0] == ',') {
-            rest++;
-            trim_inplace(rest);
-            uint8_t vidx = 0;
-            if (!get_or_add_var(sym, rest, &vidx)) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s' in print()", line_no, rest);
-                return false;
-            }
-            *out_op = (vm_op_t){OP_PRINT_STR_VAR, sidx, vidx, 0};
-            return true;
+        uint8_t vidx = 0;
+        if (!get_or_add_var(sym, rest, &vidx)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%.32s' in print", line_no, rest);
+            return false;
         }
-        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid print() syntax", line_no);
-        return false;
+        *out_op = (vm_op_t){OP_PRINT_STR_VAR, sidx, vidx, 0};
+        return true;
     }
 
     uint8_t vidx = 0;
     if (!get_or_add_var(sym, inner, &vidx)) {
-        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%.32s' in print()", line_no, inner);
+        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%.32s' in print", line_no, inner);
         return false;
     }
     *out_op = (vm_op_t){OP_PRINT_VAR, vidx, 0, 0};
@@ -713,13 +708,11 @@ static bool parse_print_stmt(const char *s, vm_symtab_t *sym, vm_op_t *out_op, i
 static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symtab_t *sym, char *err_buf, size_t err_sz) {
     memset(&rule->on_init, 0, sizeof(vm_init_prog_t));
     memset(&rule->on_press, 0, sizeof(vm_prog_t));
-    memset(&rule->on_hold, 0, sizeof(vm_prog_t));
     memset(&rule->on_release, 0, sizeof(vm_prog_t));
     if (err_buf && err_sz > 0) err_buf[0] = '\0';
     if (!src || src[0] == '\0') return true;
 
     vm_prog_t *cur_prog = NULL;
-    bool ignoring_legacy_hold = false;
     block_frame_t stack[12];
     int sp = 0;
     int line_no = 0;
@@ -768,7 +761,6 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symta
             if (cur_prog) {
                 if (!close_vm_blocks(cur_prog, stack, &sp, 0, false, line_no, err_buf, err_sz)) return false;
             }
-            ignoring_legacy_hold = false;
             s[--slen] = '\0';
             while (slen > 0 && isspace((unsigned char)s[slen - 1])) {
                 s[--slen] = '\0';
@@ -777,20 +769,11 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symta
                 cur_prog = &rule->on_press;
             } else if (strcasecmp(s, "on_release") == 0 || strcasecmp(s, "release") == 0) {
                 cur_prog = &rule->on_release;
-            } else if (strcasecmp(s, "on_hold") == 0 || strcasecmp(s, "hold") == 0) {
-                cur_prog = &rule->on_hold;
-                cur_prog->has_async = true;
-                cur_prog->ops[0] = (vm_op_t){OP_JZ_PHYS, rule->trigger_key, 0, 0};
-                cur_prog->len = 1;
             } else {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown event '%s:' (use on_press: or on_release:)", line_no, s);
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown event '%.32s:' (use on_press: or on_release:)", line_no, s);
                 return false;
             }
             sp = 0;
-            continue;
-        }
-
-        if (ignoring_legacy_hold) {
             continue;
         }
 
@@ -940,14 +923,7 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symta
             continue;
         }
 
-        if (strcasecmp(s, "pass") == 0) {
-            if (cur_prog->len < MAX_VM_OPS) {
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_NOP, 0, 0, 0};
-            }
-            continue;
-        }
-
-        if (strncasecmp(s, "print(", 6) == 0) {
+        if (strncasecmp(s, "print", 5) == 0 && (s[5] == '\0' || isspace((unsigned char)s[5]))) {
             vm_op_t pop;
             if (!parse_print_stmt(s, sym, &pop, line_no, err_buf, err_sz)) {
                 return false;
@@ -1013,34 +989,6 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symta
             } else {
                 cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0, 0};
             }
-        } else if ((n == 2 || n == 3) && strcasecmp(cmd, "tap") == 0) {
-            uint8_t kcode = 0;
-            if (!resolve_key_name(arg1, &kcode)) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown key '%s'", line_no, arg1);
-                return false;
-            }
-            int ms_val = 15;
-            if (n == 3 && !parse_strict_int(arg2, 1, 10000, &ms_val)) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid tap duration '%s'", line_no, arg2);
-                return false;
-            }
-            if (kcode == VKEY_WHEEL_UP || kcode == VKEY_WHEEL_DOWN) {
-                if (cur_prog->len >= MAX_VM_OPS) {
-                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
-                    return false;
-                }
-                int8_t w = (kcode == VKEY_WHEEL_UP) ? 1 : -1;
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)w, 0, 0};
-            } else {
-                if (cur_prog->len + 3 > MAX_VM_OPS) {
-                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
-                    return false;
-                }
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_PRESS, kcode, 0, 0};
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DELAY, 0, (uint16_t)ms_val, 0};
-                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_RELEASE, kcode, 0, 0};
-                cur_prog->has_async = true;
-            }
         } else if (n == 2 && (strcasecmp(cmd, "delay") == 0 || strcasecmp(cmd, "wait") == 0 || strcasecmp(cmd, "sleep") == 0)) {
             int ms = 0;
             if (!parse_strict_int(arg1, 0, 10000, &ms)) {
@@ -1088,12 +1036,6 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symta
 
     if (cur_prog) {
         if (!close_vm_blocks(cur_prog, stack, &sp, 0, false, line_no, err_buf, err_sz)) return false;
-    }
-    if (rule->on_hold.len > 1 && rule->on_hold.len < MAX_VM_OPS) {
-        rule->on_hold.ops[rule->on_hold.len++] = (vm_op_t){OP_JMP, 0, 0, 0};
-        rule->on_hold.ops[0].arg16 = rule->on_hold.len;
-    } else if (rule->on_hold.len <= 1) {
-        rule->on_hold.len = 0;
     }
     return true;
 }
@@ -1793,9 +1735,6 @@ static void process_keyboard_input(uint8_t modifiers, const uint8_t *keys) {
             int r_idx = find_script_rule_index((uint8_t)code);
             if (r_idx >= 0) {
                 dispatch_vm_prog((uint8_t)code, &s_script_rules[r_idx].on_press);
-                if (s_script_rules[r_idx].on_hold.len > 0) {
-                    dispatch_vm_prog((uint8_t)code, &s_script_rules[r_idx].on_hold);
-                }
             } else {
                 portENTER_CRITICAL(&s_state_mux);
                 bitmap_set(s_virt_bitmap, (uint8_t)code, true);
@@ -2426,9 +2365,6 @@ static void process_mouse_report(const uint8_t *const data, const size_t length)
             int r_idx = find_script_rule_index(vcode);
             if (r_idx >= 0) {
                 dispatch_vm_prog(vcode, &s_script_rules[r_idx].on_press);
-                if (s_script_rules[r_idx].on_hold.len > 0) {
-                    dispatch_vm_prog(vcode, &s_script_rules[r_idx].on_hold);
-                }
             } else {
                 portENTER_CRITICAL(&s_state_mux);
                 bitmap_set(s_virt_bitmap, vcode, true);

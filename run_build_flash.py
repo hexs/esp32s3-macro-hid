@@ -80,7 +80,7 @@ def main():
 
     # 3. Monitor
     print("\n🖥️ Step 3: เปิดหน้าจอมอนิเตอร์ Log")
-    run_idf_cmd(f"-p {PORT} monitor", cwd=project_path, env=clean_env)
+    run_idf_cmd(f"-p {PORT} -b 921600 monitor", cwd=project_path, env=clean_env)
 
 
 if __name__ == "__main__":
