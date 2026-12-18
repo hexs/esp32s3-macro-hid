@@ -360,7 +360,7 @@ static bool add_print_string(vm_symtab_t *sym, const char *text, uint8_t *out_id
     }
     if (sym->print_count >= MAX_PRINT_STRINGS) return false;
     uint8_t idx = sym->print_count++;
-    snprintf(sym->print_pool[idx], MAX_PRINT_STR_LEN, "%s", text);
+    snprintf(sym->print_pool[idx], MAX_PRINT_STR_LEN, "%.*s", MAX_PRINT_STR_LEN - 1, text);
     *out_idx = idx;
     return true;
 }
@@ -504,7 +504,7 @@ static bool parse_condition_op(char *cond, vm_symtab_t *sym, vm_op_t *out_ins, b
 
             uint8_t v1 = 0;
             if (!get_or_add_var(sym, lhs, &v1)) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, lhs);
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%.32s'", line_no, lhs);
                 return false;
             }
             vm_cmp_op_t cop = neg ? cmp_neg[oi] : cmp_codes[oi];
@@ -546,7 +546,7 @@ static bool parse_assignment_stmt(const char *stmt, vm_symtab_t *sym, vm_op_t *o
             trim_inplace(rhs);
             uint8_t dst = 0;
             if (!get_or_add_var(sym, lhs, &dst)) {
-                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, lhs);
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%.32s'", line_no, lhs);
                 return false;
             }
             int32_t imm = 0;
@@ -575,7 +575,7 @@ static bool parse_assignment_stmt(const char *stmt, vm_symtab_t *sym, vm_op_t *o
 
     uint8_t dst = 0;
     if (!get_or_add_var(sym, lhs, &dst)) {
-        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s'", line_no, lhs);
+        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%.32s'", line_no, lhs);
         return false;
     }
 
@@ -703,7 +703,7 @@ static bool parse_print_stmt(const char *s, vm_symtab_t *sym, vm_op_t *out_op, i
 
     uint8_t vidx = 0;
     if (!get_or_add_var(sym, inner, &vidx)) {
-        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%s' in print()", line_no, inner);
+        if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid variable '%.32s' in print()", line_no, inner);
         return false;
     }
     *out_op = (vm_op_t){OP_PRINT_VAR, vidx, 0, 0};

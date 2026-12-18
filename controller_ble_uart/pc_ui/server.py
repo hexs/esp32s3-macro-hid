@@ -4,6 +4,10 @@ import threading
 from collections import deque
 from pathlib import Path
 
+import hexss
+
+hexss.check_packages('flask>=3.0.0', 'pyserial>=3.5', auto_install=True)
+
 import serial
 from flask import Flask, jsonify, request, send_from_directory
 from serial.tools import list_ports
@@ -216,7 +220,8 @@ def api_status():
         rsp["port"] = bridge.port_name
         return jsonify(rsp)
     except Exception as exc:
-        return jsonify({"serial_connected": True, "ble_connected": False, "port": bridge.port_name, "err": str(exc)}), 504
+        return jsonify(
+            {"serial_connected": True, "ble_connected": False, "port": bridge.port_name, "err": str(exc)}), 504
 
 
 @app.route("/api/logs", methods=["GET"])
