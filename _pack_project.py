@@ -36,8 +36,9 @@ SKIP_DIRS = {
     '__pycache__', '.venv', 'venv', 'env', '.git', '.idea', '.vscode',
     'build', 'managed_components', 'node_modules', 'dist', '.pytest_cache',
     'controller_ble',
-    'controller_ble_mouse_test',
+    # 'controller_ble_mouse_test',
     'controller_ble_web',
+    # 'controller_ble_uart',
     'controller_uart_device',
     'controller_uart_host',
     'controller_ble_uart/pc_ui/'
@@ -136,7 +137,6 @@ def main() -> None:
     for p in sorted(ROOT.rglob('*')):
         if p.is_file() and should_include_file(p, include_filters):
             rel = p.relative_to(ROOT).as_posix()
-            # แปลงเฉพาะ CRLF -> LF อย่างเดียว ห้ามลบ \n\n\n\n เด็ดขาด!
             content = p.read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
             line_count = content.count('\n') + 1
             collected_files.append((rel, content, line_count))
