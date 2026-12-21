@@ -8,9 +8,9 @@ from hexss.serial import get_comport
 PORT = get_comport("USB Serial Port")
 
 # PROJECT_DIR = "controller_ble"
-PROJECT_DIR = "controller_ble_mouse_test"
+# PROJECT_DIR = "controller_ble_mouse_test"
 # PROJECT_DIR = "controller_ble_web"
-# PROJECT_DIR = "controller_ble_uart"
+PROJECT_DIR = "controller_ble_uart"
 
 # ตั้งค่าเวอร์ชันและตำแหน่งติดตั้ง ESP-IDF
 IDF_VERSION = "v6.1.1"

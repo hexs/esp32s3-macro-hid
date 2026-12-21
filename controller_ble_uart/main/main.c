@@ -1043,24 +1043,30 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symta
 // =========================================================================
 // 2. ตัวแปรสถานะ BLE GATT HID (Pure BLE 2.4 GHz — No Wi-Fi)
 // =========================================================================
-#define MOUSE_PACE_US         7000ULL
-#define NOTIFY_BTN_IMMEDIATE  (1U << 0)
-#define NOTIFY_MOVE_EVENT     (1U << 1)
-#define NOTIFY_TIMER_EXPIRED  (1U << 2)
-static esp_timer_handle_t s_mouse_pace_timer = NULL;
-static volatile bool s_mouse_timer_armed = false;
-
 static esp_hidd_dev_t *s_ble_hid_dev = NULL;
 static volatile bool s_ble_connected = false;
+static volatile bool s_ble_congested = false;
+static bool s_ll_link_active = false;
 static esp_bd_addr_t s_peer_bd_addr = {0};
 
-// Zero-Loss Mouse Accumulator & Dedicated BLE TX Task (ป้องกันแพ็กเก็ต USB 1000Hz ล้นคิว BLE)
+// คาบเวลา BLE Connection Interval จริงจาก Link Layer (7.50ms = 7500us, 11.25ms = 11250us)
+static volatile uint16_t s_conn_interval_units = 6;
+static volatile uint32_t s_conn_interval_us    = 7500;
+static uint32_t s_active_timer_period_us       = 0;
+static uint8_t s_conn_param_retry              = 0;
+
+// Zero-Loss Mouse Accumulator & Hybrid Periodic Hardware Pacer
 static int32_t s_acc_dx = 0;
 static int32_t s_acc_dy = 0;
 static int32_t s_acc_wheel = 0;
 static uint8_t s_last_sent_mouse_btns = 0;
 static bool s_force_mouse_sync = false;
 static TaskHandle_t s_ble_mouse_tx_task_handle = NULL;
+
+static esp_timer_handle_t s_tx_pace_timer = NULL;
+static esp_timer_handle_t s_tx_retry_timer = NULL;
+static volatile bool s_tx_timer_running = false;
+static volatile bool s_tx_slot_ready = true;
 
 #define REPORT_ID_KEYBOARD  1
 #define REPORT_ID_MOUSE     2
@@ -1175,17 +1181,43 @@ static void sync_virtual_keyboard_ble(bool force_send) {
     }
 }
 
-static void mouse_pace_timer_cb(void *arg) {
+static void tx_pace_timer_cb(void *arg) {
     (void)arg;
-    s_mouse_timer_armed = false;
+    s_tx_slot_ready = true;
     if (s_ble_mouse_tx_task_handle) {
-        xTaskNotify(s_ble_mouse_tx_task_handle, NOTIFY_TIMER_EXPIRED, eSetBits);
+        xTaskNotifyGive(s_ble_mouse_tx_task_handle);
     }
 }
 
-// สะสมระยะเมาส์ (Zero-Loss Accumulator) ทั้งจาก USB จริงและจาก KeyScript VM แล้วปลุก ble_mouse_tx_task
+static void stop_pace_timer(void) {
+    if (s_tx_pace_timer && s_tx_timer_running) {
+        esp_timer_stop(s_tx_pace_timer);
+        s_tx_timer_running = false;
+        s_active_timer_period_us = 0;
+    }
+    if (s_tx_retry_timer) esp_timer_stop(s_tx_retry_timer);
+    s_tx_slot_ready = true;
+}
+
+static void start_or_sync_periodic_pace_timer(uint32_t period_us) {
+    if (!s_tx_timer_running || s_active_timer_period_us != period_us) {
+        esp_timer_stop(s_tx_pace_timer);
+        esp_timer_start_periodic(s_tx_pace_timer, period_us);
+        s_tx_timer_running = true;
+        s_active_timer_period_us = period_us;
+    }
+}
+
+static void reset_periodic_pace_phase(uint32_t period_us) {
+    esp_timer_stop(s_tx_pace_timer);
+    esp_timer_start_periodic(s_tx_pace_timer, period_us);
+    s_tx_timer_running = true;
+    s_active_timer_period_us = period_us;
+}
+
+// สะสมระยะเมาส์ (Zero-Loss Accumulator) และปลุก ble_mouse_tx_task เฉพาะเมื่อถึง Slot ส่งหรือปุ่มคลิกเปลี่ยน
 static void sync_virtual_mouse_ble(int16_t dx, int16_t dy, int8_t wheel, bool force_send) {
-    uint32_t notify_bits = 0;
+    bool wake_tx = false;
     portENTER_CRITICAL(&s_state_mux);
     s_acc_dx += (int32_t)dx;
     s_acc_dy += (int32_t)dy;
@@ -1194,114 +1226,101 @@ static void sync_virtual_mouse_ble(int16_t dx, int16_t dy, int8_t wheel, bool fo
         s_force_mouse_sync = true;
     }
     uint8_t buttons = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
-    bool btn_changed = (buttons != s_last_sent_mouse_btns);
-    if (btn_changed || s_force_mouse_sync) {
-        notify_bits |= NOTIFY_BTN_IMMEDIATE;
-    }
-    if (s_acc_dx != 0 || s_acc_dy != 0 || s_acc_wheel != 0) {
-        notify_bits |= NOTIFY_MOVE_EVENT;
+    bool btn_immediate = (buttons != s_last_sent_mouse_btns) || s_force_mouse_sync;
+    bool has_move = (s_acc_dx != 0 || s_acc_dy != 0 || s_acc_wheel != 0);
+    if (btn_immediate || (has_move && s_tx_slot_ready)) {
+        wake_tx = true;
     }
     portEXIT_CRITICAL(&s_state_mux);
 
-    if (notify_bits && s_ble_mouse_tx_task_handle) {
-        xTaskNotify(s_ble_mouse_tx_task_handle, notify_bits, eSetBits);
+    if (wake_tx && s_ble_mouse_tx_task_handle) {
+        xTaskNotifyGive(s_ble_mouse_tx_task_handle);
     }
 }
 
-// Task ส่งรายงานเมาส์ออกทาง BLE บน Core 0: คลิกส่งทันที 0ms delay / ขยับคุมจังหวะ 7000 us ด้วย esp_timer
+// Task ส่งรายงานเมาส์ออกทาง BLE บน Core 0 (Priority 22): ซิงค์คาบเวลาตรงกับ BLE Interval จริง + Fast Retry 1.5ms
 static void ble_mouse_tx_task(void *arg) {
     (void)arg;
-    const esp_timer_create_args_t timer_args = {
-        .callback = mouse_pace_timer_cb,
-        .name = "mouse_pace"
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_mouse_pace_timer));
-
-    int64_t next_move_allowed_us = 0;
     while (true) {
-        uint32_t bits = 0;
-        xTaskNotifyWait(0, 0xFFFFFFFFU, &bits, pdMS_TO_TICKS(50));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
 
-        while (true) {
-            int8_t send_dx = 0, send_dy = 0, send_wheel = 0;
-            uint8_t btns = 0;
-            bool btn_changed = false;
-            bool force = false;
-            bool has_move = false;
+        portENTER_CRITICAL(&s_state_mux);
+        uint8_t peek_btns = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
+        bool btn_immediate_now = (peek_btns != s_last_sent_mouse_btns) || s_force_mouse_sync;
+        portEXIT_CRITICAL(&s_state_mux);
 
-            portENTER_CRITICAL(&s_state_mux);
-            btns = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
-            if (!s_ble_connected) {
-                s_acc_dx = 0;
-                s_acc_dy = 0;
-                s_acc_wheel = 0;
-                s_last_sent_mouse_btns = btns;
-                s_force_mouse_sync = false;
-                portEXIT_CRITICAL(&s_state_mux);
-                break;
-            }
-            btn_changed = (btns != s_last_sent_mouse_btns);
-            force = s_force_mouse_sync;
-            has_move = (s_acc_dx != 0 || s_acc_dy != 0 || s_acc_wheel != 0);
+        if (!s_tx_slot_ready && !btn_immediate_now) {
+            continue;
+        }
+        if (s_ble_congested && !btn_immediate_now) {
+            s_tx_slot_ready = false;
+            start_or_sync_periodic_pace_timer(s_conn_interval_us);
+            continue;
+        }
 
-            if (!has_move && !btn_changed && !force) {
-                portEXIT_CRITICAL(&s_state_mux);
-                break;
-            }
+        int32_t dx_raw = 0, dy_raw = 0, wheel_raw = 0;
+        uint8_t btns = 0, prev_btns = 0;
+        bool btn_changed = false, force = false;
 
-            if (!btn_changed && !force) {
-                int64_t now_us = esp_timer_get_time();
-                if (now_us < next_move_allowed_us) {
-                    uint64_t wait_us = (uint64_t)(next_move_allowed_us - now_us);
-                    portEXIT_CRITICAL(&s_state_mux);
-                    if (!s_mouse_timer_armed) {
-                        s_mouse_timer_armed = true;
-                        esp_timer_start_once(s_mouse_pace_timer, wait_us);
-                    }
-                    break;
-                }
-            }
+        portENTER_CRITICAL(&s_state_mux);
+        dx_raw = s_acc_dx;
+        dy_raw = s_acc_dy;
+        wheel_raw = s_acc_wheel;
+        btns = (uint8_t)(s_virt_bitmap[VKEY_MOUSE_LEFT >> 3] & 0x1F);
+        prev_btns = s_last_sent_mouse_btns;
+        btn_changed = (btns != prev_btns);
+        force = s_force_mouse_sync;
 
-            send_dx = clamp_int8(s_acc_dx);
-            send_dy = clamp_int8(s_acc_dy);
-            send_wheel = clamp_int8(s_acc_wheel);
-            s_acc_dx -= send_dx;
-            s_acc_dy -= send_dy;
-            s_acc_wheel -= send_wheel;
+        if (!s_ble_connected) {
+            s_acc_dx = 0;
+            s_acc_dy = 0;
+            s_acc_wheel = 0;
             s_last_sent_mouse_btns = btns;
             s_force_mouse_sync = false;
             portEXIT_CRITICAL(&s_state_mux);
+            stop_pace_timer();
+            continue;
+        }
 
-            if (s_mouse_timer_armed) {
-                esp_timer_stop(s_mouse_pace_timer);
-                s_mouse_timer_armed = false;
-            }
+        int8_t send_dx = clamp_int8(dx_raw);
+        int8_t send_dy = clamp_int8(dy_raw);
+        int8_t send_wheel = clamp_int8(wheel_raw);
 
-            esp_err_t err = send_mouse_report_ble(btns, send_dx, send_dy, send_wheel);
-            if (err != ESP_OK) {
-                if (s_ble_connected) {
-                    portENTER_CRITICAL(&s_state_mux);
-                    s_acc_dx += send_dx;
-                    s_acc_dy += send_dy;
-                    s_acc_wheel += send_wheel;
-                    if (btn_changed || force) {
-                        s_force_mouse_sync = true;
-                    }
-                    portEXIT_CRITICAL(&s_state_mux);
-                }
-                next_move_allowed_us = esp_timer_get_time() + 4000LL;
-                s_mouse_timer_armed = true;
-                esp_timer_start_once(s_mouse_pace_timer, 4000ULL);
-                break;
-            }
+        if (send_dx == 0 && send_dy == 0 && send_wheel == 0 && !btn_changed && !force) {
+            portEXIT_CRITICAL(&s_state_mux);
+            stop_pace_timer();
+            continue;
+        }
 
-            if (send_dx != 0 || send_dy != 0 || send_wheel != 0) {
-                next_move_allowed_us = esp_timer_get_time() + (int64_t)MOUSE_PACE_US;
+        s_acc_dx -= send_dx;
+        s_acc_dy -= send_dy;
+        s_acc_wheel -= send_wheel;
+        s_last_sent_mouse_btns = btns;
+        s_force_mouse_sync = false;
+        portEXIT_CRITICAL(&s_state_mux);
+
+        s_tx_slot_ready = false;
+        uint32_t cur_period_us = s_conn_interval_us;
+
+        if (!s_tx_timer_running || btn_changed || force) {
+            reset_periodic_pace_phase(cur_period_us);
+        } else {
+            start_or_sync_periodic_pace_timer(cur_period_us);
+        }
+
+        esp_err_t err = send_mouse_report_ble(btns, send_dx, send_dy, send_wheel);
+        if (err != ESP_OK && s_ble_connected) {
+            portENTER_CRITICAL(&s_state_mux);
+            s_acc_dx += send_dx;
+            s_acc_dy += send_dy;
+            s_acc_wheel += send_wheel;
+            s_last_sent_mouse_btns = prev_btns;
+            if (force) {
+                s_force_mouse_sync = true;
             }
-            if (!btn_changed) {
-                // หากยังมีระยะค้างใน Accumulator รอบถัดไปจะตั้ง esp_timer รอ 7000 us อัตโนมัติ
-                continue;
-            }
+            portEXIT_CRITICAL(&s_state_mux);
+            esp_timer_stop(s_tx_retry_timer);
+            esp_timer_start_once(s_tx_retry_timer, 1500);
         }
     }
 }
@@ -1453,13 +1472,13 @@ static int32_t vm_exec_one_op(const vm_op_t *ops, uint8_t len, uint8_t *pc_ptr, 
     case OP_MOUSE_MOVE: {
         int8_t dx = (int8_t)ins.arg8;
         int8_t dy = (int8_t)(uint8_t)ins.arg16;
-        sync_virtual_mouse_ble(dx, dy, 0, true);
+        sync_virtual_mouse_ble(dx, dy, 0, false);
         (*pc_ptr)++;
         return 0;
     }
     case OP_MOUSE_WHEEL: {
         int8_t w = (int8_t)ins.arg8;
-        sync_virtual_mouse_ble(0, 0, w, true);
+        sync_virtual_mouse_ble(0, 0, w, false);
         (*pc_ptr)++;
         return 0;
     }
@@ -1772,21 +1791,30 @@ static uint8_t s_hidd_service_uuid128[16] = {
     0x00, 0x10, 0x00, 0x00, 0x12, 0x18, 0x00, 0x00
 };
 
+// Primary ADV = 31 ไบต์เป๊ะ (Flags 3B + Appearance 4B + Interval 6B + UUID128 18B) ไม่โดนตัดแหว่ง!
 static esp_ble_adv_data_t s_ble_adv_data = {
     .set_scan_rsp = false,
-    .include_name = true,
-    .include_txpower = true,
-    .min_interval = 0x0006,
-    .max_interval = 0x000C,
-    .appearance = 0x03C0,
-    .manufacturer_len = 0,
-    .p_manufacturer_data = NULL,
-    .service_data_len = 0,
-    .p_service_data = NULL,
+    .include_name = false,
+    .include_txpower = false,
+    .min_interval = 0x0006, // ขอ 7.50 ms
+    .max_interval = 0x0006, // เพดาน 7.50 ms
+    .appearance = 0x03C0,   // HID Generic
     .service_uuid_len = sizeof(s_hidd_service_uuid128),
     .p_service_uuid = s_hidd_service_uuid128,
     .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
 };
+
+// Scan Response = 22 ไบต์ (ส่งชื่ออุปกรณ์เต็มๆ + TX Power ให้ Windows เห็นครบถ้วน)
+static esp_ble_adv_data_t s_ble_scan_rsp_data = {
+    .set_scan_rsp = true,
+    .include_name = true,
+    .include_txpower = true,
+    .appearance = 0x03C0,
+};
+
+static uint8_t s_adv_config_done = 0;
+#define ADV_CONFIG_FLAG      (1 << 0)
+#define SCAN_RSP_CONFIG_FLAG (1 << 1)
 
 static esp_ble_adv_params_t s_ble_adv_params = {
     .adv_int_min = 0x20,
@@ -1797,20 +1825,77 @@ static esp_ble_adv_params_t s_ble_adv_params = {
     .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
 
-static void request_fast_ble_conn_interval(const esp_bd_addr_t bd_addr) {
+static esp_timer_handle_t s_conn_param_timer = NULL;
+
+static void conn_param_timer_cb(void *arg) {
+    (void)arg;
+    if (!s_ble_connected || s_conn_interval_units <= 6) {
+        return;
+    }
     esp_ble_conn_update_params_t conn_params = {0};
-    memcpy(conn_params.bda, bd_addr, sizeof(esp_bd_addr_t));
-    conn_params.min_int = 0x06; // 7.5 ms (เร็วสุดของ BLE HID)
-    conn_params.max_int = 0x09; // 11.25 ms
+    memcpy(conn_params.bda, s_peer_bd_addr, sizeof(esp_bd_addr_t));
+    conn_params.min_int = 0x06; // 7.50 ms
+    conn_params.max_int = (s_conn_param_retry < 2) ? 0x06 : 0x09;
     conn_params.latency = 0;
-    conn_params.timeout = 400;  // 4.0 s
+    conn_params.timeout = 400; // 4s
+    s_conn_param_retry++;
+
+    ESP_LOGI(TAG, "Requesting Fast BLE Interval (try #%u: min=%.2fms, max=%.2fms)...",
+             s_conn_param_retry, conn_params.min_int * 1.25f, conn_params.max_int * 1.25f);
     esp_ble_gap_update_conn_params(&conn_params);
+
+    if (s_conn_param_retry < 3) {
+        esp_timer_start_once(s_conn_param_timer, 2000000);
+    }
+}
+
+static void custom_gatts_event_handler(esp_gatts_cb_event_t event,
+                                       esp_gatt_if_t gatts_if,
+                                       esp_ble_gatts_cb_param_t *param) {
+    if (event == ESP_GATTS_CONNECT_EVT && param) {
+        if (!s_ll_link_active) {
+            s_ll_link_active = true;
+            memcpy(s_peer_bd_addr, param->connect.remote_bda, sizeof(esp_bd_addr_t));
+            s_ble_congested = false;
+            s_conn_param_retry = 0;
+            if (param->connect.conn_params.interval >= 6) {
+                s_conn_interval_units = param->connect.conn_params.interval;
+                s_conn_interval_us = (uint32_t)s_conn_interval_units * 1250U;
+                ESP_LOGI(TAG, "Initial BLE Interval: %.2f ms (%.1f Hz)",
+                         s_conn_interval_units * 1.25f, 1000000.0f / (float)s_conn_interval_us);
+            }
+            if (s_conn_param_timer && s_conn_interval_units > 6) {
+                esp_timer_stop(s_conn_param_timer);
+                esp_timer_start_once(s_conn_param_timer, 1200000);
+            }
+        }
+    } else if (event == ESP_GATTS_CONGEST_EVT && param) {
+        s_ble_congested = param->congest.congested;
+        if (!s_ble_congested && s_ble_mouse_tx_task_handle) {
+            xTaskNotifyGive(s_ble_mouse_tx_task_handle);
+        }
+    } else if (event == ESP_GATTS_DISCONNECT_EVT) {
+        s_ll_link_active = false;
+        s_ble_congested = false;
+        stop_pace_timer();
+    }
+
+    esp_hidd_gatts_event_handler(event, gatts_if, param);
 }
 
 static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
     switch (event) {
     case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
-        esp_ble_gap_start_advertising(&s_ble_adv_params);
+        s_adv_config_done &= (uint8_t)(~ADV_CONFIG_FLAG);
+        if (s_adv_config_done == 0) {
+            esp_ble_gap_start_advertising(&s_ble_adv_params);
+        }
+        break;
+    case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
+        s_adv_config_done &= (uint8_t)(~SCAN_RSP_CONFIG_FLAG);
+        if (s_adv_config_done == 0) {
+            esp_ble_gap_start_advertising(&s_ble_adv_params);
+        }
         break;
     case ESP_GAP_BLE_SEC_REQ_EVT:
         esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
@@ -1819,17 +1904,30 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         if (param->ble_security.auth_cmpl.success) {
             memcpy(s_peer_bd_addr, param->ble_security.auth_cmpl.bd_addr, sizeof(esp_bd_addr_t));
             s_ble_connected = true;
-            ESP_LOGI(TAG, "BLE Pairing & Auth Success! Requesting 7.5ms BLE Connection Interval...");
-            request_fast_ble_conn_interval(s_peer_bd_addr);
+            ESP_LOGI(TAG, ">>> BLE Pairing & Auth Success! <<<");
+            if (s_conn_param_timer && s_conn_interval_units > 6) {
+                esp_timer_stop(s_conn_param_timer);
+                esp_timer_start_once(s_conn_param_timer, 1200000);
+            }
         } else {
-            ESP_LOGW(TAG, "BLE Auth Failed, reason: 0x%x", param->ble_security.auth_cmpl.fail_reason);
+            ESP_LOGW(TAG, "BLE Auth Failed (reason=0x%x) - กรุณากด Remove Device บน Windows แล้วจับคู่ใหม่",
+                     param->ble_security.auth_cmpl.fail_reason);
         }
         break;
     case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
-        ESP_LOGI(TAG, "BLE Conn Interval active: %.2f ms (status=%d, latency=%d)",
-                 param->update_conn_params.conn_int * 1.25f,
+        if (param->update_conn_params.status == ESP_BT_STATUS_SUCCESS &&
+            param->update_conn_params.conn_int >= 6) {
+            s_conn_interval_units = param->update_conn_params.conn_int;
+            s_conn_interval_us = (uint32_t)s_conn_interval_units * 1250U;
+        }
+        ESP_LOGI(TAG, ">>> BLE Connection Interval ปัจจุบัน: %.2f ms (%.1f Hz, status=%d, latency=%d) <<<",
+                 s_conn_interval_units * 1.25f,
+                 1000000.0f / (float)s_conn_interval_us,
                  param->update_conn_params.status,
                  param->update_conn_params.latency);
+        if (s_conn_interval_units <= 6 && s_conn_param_timer) {
+            esp_timer_stop(s_conn_param_timer);
+        }
         break;
     default:
         break;
@@ -1837,18 +1935,27 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 }
 
 static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, int32_t id, void *event_data) {
+    (void)handler_args;
+    (void)base;
+    (void)event_data;
     esp_hidd_event_t event = (esp_hidd_event_t)id;
     switch (event) {
     case ESP_HIDD_START_EVENT:
         ESP_LOGI(TAG, "BLE HID Started, Advertising as '%s'...", s_ble_hid_config.device_name);
+        s_adv_config_done = ADV_CONFIG_FLAG | SCAN_RSP_CONFIG_FLAG;
         esp_ble_gap_config_adv_data(&s_ble_adv_data);
+        esp_ble_gap_config_adv_data(&s_ble_scan_rsp_data);
         break;
     case ESP_HIDD_CONNECT_EVENT:
         s_ble_connected = true;
-        ESP_LOGI(TAG, ">>> Bluetooth Connected to PC/Device! <<<");
+        ESP_LOGI(TAG, ">>> Bluetooth Connected to PC! เมาส์ในคอมพร้อมขยับแล้ว <<<");
         break;
     case ESP_HIDD_DISCONNECT_EVENT:
         s_ble_connected = false;
+        s_ll_link_active = false;
+        s_ble_congested = false;
+        if (s_conn_param_timer) esp_timer_stop(s_conn_param_timer);
+        stop_pace_timer();
         portENTER_CRITICAL(&s_state_mux);
         s_acc_dx = 0;
         s_acc_dy = 0;
@@ -1863,12 +1970,35 @@ static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, i
 }
 
 static void init_ble_hid(void) {
+    const esp_timer_create_args_t conn_timer_args = {
+        .callback = &conn_param_timer_cb,
+        .name = "ble_conn_param"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&conn_timer_args, &s_conn_param_timer));
+
+    const esp_timer_create_args_t pace_timer_args = {
+        .callback = &tx_pace_timer_cb,
+        .name = "ble_tx_pace"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&pace_timer_args, &s_tx_pace_timer));
+
+    const esp_timer_create_args_t retry_timer_args = {
+        .callback = &tx_pace_timer_cb,
+        .name = "ble_tx_retry"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&retry_timer_args, &s_tx_retry_timer));
+
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
     ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
     ESP_ERROR_CHECK(esp_bluedroid_init());
     ESP_ERROR_CHECK(esp_bluedroid_enable());
+
+    // ดันกำลังส่ง BLE สูงสุด (+9 dBm) ลดโอกาสแพ็กเก็ตตกหล่นและ Retransmit บนคลื่น 2.4GHz
+    esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_P9);
+    esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
+    esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_CONN_HDL0, ESP_PWR_LVL_P9);
 
     ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_event_handler));
     ESP_ERROR_CHECK(esp_ble_gap_set_device_name(s_ble_hid_config.device_name));
@@ -1884,7 +2014,7 @@ static void init_ble_hid(void) {
     esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(uint8_t));
     esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(uint8_t));
 
-    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(esp_hidd_gatts_event_handler));
+    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(custom_gatts_event_handler));
     ESP_ERROR_CHECK(esp_hidd_dev_init(&s_ble_hid_config, ESP_HID_TRANSPORT_BLE, ble_hidd_event_callback, &s_ble_hid_dev));
 }
 
@@ -2360,24 +2490,26 @@ static void execute_binary_frame(const uint8_t *payload, uint8_t len) {
         }
     }
 
-    uint32_t notify_bits = 0;
+    bool wake_mouse_tx = false;
     if (sum_dx != 0 || sum_dy != 0 || sum_wheel != 0) {
         s_acc_dx += sum_dx;
         s_acc_dy += sum_dy;
         s_acc_wheel += sum_wheel;
-        notify_bits |= NOTIFY_MOVE_EVENT;
+        if (s_tx_slot_ready) {
+            wake_mouse_tx = true;
+        }
     }
     if (mouse_btn_changed || panic_reset) {
         s_force_mouse_sync = true;
-        notify_bits |= NOTIFY_BTN_IMMEDIATE;
+        wake_mouse_tx = true;
     }
     portEXIT_CRITICAL(&s_state_mux);
 
     if (kbd_changed) {
         sync_virtual_keyboard_ble(panic_reset);
     }
-    if (notify_bits && s_ble_mouse_tx_task_handle) {
-        xTaskNotify(s_ble_mouse_tx_task_handle, notify_bits, eSetBits);
+    if (wake_mouse_tx && s_ble_mouse_tx_task_handle) {
+        xTaskNotifyGive(s_ble_mouse_tx_task_handle);
     }
 }
 
@@ -2535,33 +2667,114 @@ static void init_uart_protocol(void) {
 // =========================================================================
 // 7. ฟังก์ชันฝั่ง USB Host (แยกไปรันบน Core 1 ไม่ชนกับ Wi-Fi/BLE บน Core 0)
 // =========================================================================
+// สถานะ Auto-Detect รูปแบบแพ็กเก็ต USB Mouse (0 = รอตรวจจับ, 1 = ไม่มี Report ID, 2 = มี Report ID)
+typedef enum {
+    USB_ID_UNKNOWN = 0,
+    USB_ID_NONE    = 1,
+    USB_ID_PRESENT = 2,
+} usb_report_id_mode_t;
+
+static usb_report_id_mode_t s_usb_id_mode = USB_ID_UNKNOWN;
+static uint8_t s_usb_locked_rid = 0;
+static uint8_t s_usb_cand_rid = 0;
+static uint8_t s_usb_cand_streak = 0;
+
+static inline void reset_usb_mouse_autodetect(void) {
+    s_usb_id_mode = USB_ID_UNKNOWN;
+    s_usb_locked_rid = 0;
+    s_usb_cand_rid = 0;
+    s_usb_cand_streak = 0;
+}
+
 static void process_mouse_report(const uint8_t *const data, const size_t length) {
     if (length < 3) return;
 
-    const uint8_t *p = data;
-    size_t plen = length;
-
-    // ตรวจจับ Report ID นำหน้า (เช่นแพ็กเก็ต Native 16-bit 8 ไบต์ที่ขึ้นต้นด้วย 0x01..0x05)
-    if (length >= 5 && data[0] >= 0x01 && data[0] <= 0x05) {
-        p = &data[1];
-        plen = length - 1;
+    // มาตรฐาน USB HID 1.11 (6.2.2.7): Report ID 0x00 ไม่มีอยู่จริง
+    // หากพบ data[0] == 0x00 แปลว่าเมาส์ตัวนี้ไม่มี Report ID นำหน้าแน่นอน 100%
+    if (s_usb_id_mode == USB_ID_UNKNOWN) {
+        if (data[0] == 0x00 || length <= 4) {
+            s_usb_id_mode = USB_ID_NONE;
+            ESP_LOGI(TAG, "Auto-Detected USB Mouse Format: No Report ID (len=%u)", (unsigned)length);
+        } else if (length >= 6 && data[0] >= 0x01 && data[0] <= 0x09) {
+            bool has_xyw = false;
+            for (size_t i = 2; i < length && i < 7; i++) {
+                if (data[i] != 0) {
+                    has_xyw = true;
+                    break;
+                }
+            }
+            if (has_xyw && data[1] == 0x00) {
+                s_usb_cand_streak = (s_usb_cand_rid == data[0]) ? (s_usb_cand_streak + 1) : 1;
+                s_usb_cand_rid = data[0];
+                if (s_usb_cand_streak >= 2) {
+                    s_usb_id_mode = USB_ID_PRESENT;
+                    s_usb_locked_rid = data[0];
+                    ESP_LOGI(TAG, "Auto-Detected USB Mouse Format: Report ID=0x%02X (len=%u)",
+                             s_usb_locked_rid, (unsigned)length);
+                }
+            } else if (!has_xyw && data[1] != 0x00) {
+                s_usb_id_mode = USB_ID_PRESENT;
+                s_usb_locked_rid = data[0];
+                ESP_LOGI(TAG, "Auto-Detected USB Mouse Format: Report ID=0x%02X (len=%u)",
+                         s_usb_locked_rid, (unsigned)length);
+            }
+        } else {
+            s_usb_id_mode = USB_ID_NONE;
+        }
+    } else if (s_usb_id_mode == USB_ID_PRESENT && data[0] == 0x00) {
+        s_usb_id_mode = USB_ID_NONE;
     }
 
-    uint8_t buttons = (uint8_t)(p[0] & 0x1F);
+    uint8_t buttons = 0;
     int16_t dx = 0, dy = 0;
     int8_t wheel = 0;
 
-    if (plen == 3) {
-        dx = (int8_t)p[1];
-        dy = (int8_t)p[2];
-    } else if (plen == 4 || plen == 5) {
-        dx = (int8_t)p[1];
-        dy = (int8_t)p[2];
-        wheel = (int8_t)p[3];
-    } else if (plen >= 6) {
-        dx = (int16_t)((uint16_t)p[1] | ((uint16_t)p[2] << 8));
-        dy = (int16_t)((uint16_t)p[3] | ((uint16_t)p[4] << 8));
-        wheel = (int8_t)p[5];
+    if (s_usb_id_mode == USB_ID_PRESENT) {
+        if (data[0] != s_usb_locked_rid) {
+            return;
+        }
+        const uint8_t *p = &data[1];
+        size_t plen = length - 1;
+        buttons = (uint8_t)(p[0] & 0x1F);
+        if (plen == 3) {
+            dx = (int8_t)p[1];
+            dy = (int8_t)p[2];
+        } else if (plen == 4 || plen == 5) {
+            dx = (int8_t)p[1];
+            dy = (int8_t)p[2];
+            wheel = (int8_t)p[3];
+        } else if (plen >= 6) {
+            dx = (int16_t)((uint16_t)p[1] | ((uint16_t)p[2] << 8));
+            dy = (int16_t)((uint16_t)p[3] | ((uint16_t)p[4] << 8));
+            wheel = (int8_t)p[5];
+        }
+    } else {
+        if (s_usb_id_mode == USB_ID_UNKNOWN) {
+            bool has_xyw = false;
+            for (size_t i = 2; i < length && i < 7; i++) {
+                if (data[i] != 0) { has_xyw = true; break; }
+            }
+            buttons = has_xyw ? 0 : (uint8_t)(data[0] & 0x1F);
+        } else {
+            buttons = (uint8_t)(data[0] & 0x1F);
+        }
+
+        if (length == 3) {
+            dx = (int8_t)data[1];
+            dy = (int8_t)data[2];
+        } else if (length == 4 || length == 5) {
+            dx = (int8_t)data[1];
+            dy = (int8_t)data[2];
+            wheel = (int8_t)data[3];
+        } else if (length == 6 || length == 7) {
+            dx = (int16_t)((uint16_t)data[1] | ((uint16_t)data[2] << 8));
+            dy = (int16_t)((uint16_t)data[3] | ((uint16_t)data[4] << 8));
+            wheel = (int8_t)data[5];
+        } else {
+            dx = (int16_t)((uint16_t)data[2] | ((uint16_t)data[3] << 8));
+            dy = (int16_t)((uint16_t)data[4] | ((uint16_t)data[5] << 8));
+            wheel = (int8_t)data[6];
+        }
     }
 
     uint8_t prev_buttons = 0;
@@ -2677,6 +2890,7 @@ static void hid_host_interface_callback(hid_host_device_handle_t hid_device_hand
         if (dev_params.proto == HID_PROTOCOL_KEYBOARD) {
             reset_keyboard_states();
         } else if (dev_params.proto == HID_PROTOCOL_MOUSE) {
+            reset_usb_mouse_autodetect();
             reset_mouse_states();
         }
         hid_host_device_close(hid_device_handle);
@@ -2708,6 +2922,9 @@ static void hid_host_device_callback(hid_host_device_handle_t hid_device_handle,
             return;
         }
 
+        if (dev_params.proto == HID_PROTOCOL_MOUSE) {
+            reset_usb_mouse_autodetect();
+        }
         ESP_LOGI(TAG, "USB HID Device Connected! Proto: %d (1=Kbd, 2=Mouse)", dev_params.proto);
         if (hid_host_device_open(hid_device_handle, &dev_config) != ESP_OK) {
             ESP_LOGE(TAG, "Failed to open HID device (Proto %d)", dev_params.proto);
@@ -2772,7 +2989,7 @@ void app_main(void) {
 
     // 2. เริ่มต้น BLE HID (Official esp_hidd) และ Task ส่งเมาส์ความหน่วงต่ำบน Core 0
     init_ble_hid();
-    xTaskCreatePinnedToCore(ble_mouse_tx_task, "ble_mouse_tx", 4096, NULL, 19, &s_ble_mouse_tx_task_handle, 0);
+    xTaskCreatePinnedToCore(ble_mouse_tx_task, "ble_mouse_tx", 4096, NULL, 22, &s_ble_mouse_tx_task_handle, 0);
 
     // 3. สร้าง Task ดูแลระบบ USB Host บน Core 1 (แยกขาดจาก Wi-Fi/BLE บน Core 0)
     BaseType_t task_created = xTaskCreatePinnedToCore(
