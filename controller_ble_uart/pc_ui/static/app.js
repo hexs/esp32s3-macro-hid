@@ -124,8 +124,6 @@ let selectedKey = null;
 let ctxKey = null;
 let modalKey = null;
 let copiedScript = "";
-let liveTesterOn = false;
-let lastTestedKey = null;
 
 function registerKey(kObj){
   ALL_KEYS.push(kObj);
@@ -159,6 +157,7 @@ function createKeyElement(hex, name, mainLbl, topLbl, cls){
 
   el.addEventListener("click", (e) => {
     e.stopPropagation();
+    closeCtxMenu();
     selectKey(kObj);
   });
   el.addEventListener("dblclick", (e) => {
@@ -291,9 +290,16 @@ function refreshUI(){
   renderSummaryTable();
 }
 
-function selectKey(kObj){
+function selectKey(kObj, skipTableRebuild = false){
+  const prevHex = selectedKey ? selectedKey.hex : null;
   selectedKey = kObj;
   document.getElementById("btnQuickEdit").disabled = false;
+  if(skipTableRebuild){
+    if(prevHex && HEX_TO_KEY[prevHex]) HEX_TO_KEY[prevHex].el.classList.remove("selected");
+    if(kObj && kObj.el) kObj.el.classList.add("selected");
+    updateInspectBar();
+    return;
+  }
   refreshUI();
 }
 
@@ -481,41 +487,37 @@ function handleImportFile(ev){
   reader.readAsText(file, "utf-8");
 }
 
-/* Live Key Tester Mode */
+/* Always-On Global Live Key & Mouse Tester */
 let wheelFlashTimer = null;
 
 function clearAllLiveDown(){
   ALL_KEYS.forEach(k => k.el.classList.remove("live-down"));
 }
 
-function toggleLiveTester(){
-  liveTesterOn = !liveTesterOn;
-  const btn = document.getElementById("btnLiveTester");
-  const bar = document.getElementById("testerBar");
-  btn.classList.toggle("active", liveTesterOn);
-  btn.textContent = liveTesterOn ? "🧪 Live Tester: ON" : "🧪 Live Tester: OFF";
-  bar.classList.toggle("open", liveTesterOn);
-  if(!liveTesterOn){
-    clearAllLiveDown();
-  }
+function isEditorModalOpen(){
+  const m = document.getElementById("editorModal");
+  return Boolean(m && m.classList.contains("open"));
 }
 
-function editLastTestedKey(){
-  if(lastTestedKey){
-    openEditorModal(lastTestedKey);
-  }
+function isFormControlTarget(target){
+  if(!target || !target.closest) return false;
+  return Boolean(target.closest("input, textarea, select"));
+}
+
+function isInteractiveUiClickTarget(target){
+  if(!target || !target.closest) return false;
+  return Boolean(
+    target.closest("button, select, input, textarea, label, a, .key, .key-chip, .ctx-menu")
+  );
 }
 
 window.addEventListener("blur", clearAllLiveDown);
 
 window.addEventListener("keydown", (e) => {
-  if(e.key === "Escape" && !document.getElementById("editorModal").classList.contains("open")){
+  if(e.key === "Escape" && !isEditorModalOpen()){
     closeCtxMenu();
   }
-  if(!liveTesterOn) return;
-  if(document.getElementById("editorModal").classList.contains("open")) return;
-  const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
-  if(tag === "input" || tag === "textarea" || tag === "select") return;
+  if(isEditorModalOpen() || isFormControlTarget(e.target)) return;
 
   const hex = BROWSER_CODE_TO_HEX[e.code];
   if(!hex) return;
@@ -524,75 +526,75 @@ window.addEventListener("keydown", (e) => {
   const kObj = HEX_TO_KEY[hex];
   if(!kObj) return;
   kObj.el.classList.add("live-down");
-  lastTestedKey = kObj;
-  selectKey(kObj);
-  document.getElementById("btnEditLastTested").disabled = false;
-  const hasScr = findRuleByHex(hex) ? "มี Custom Script" : "Default Pass-through";
-  document.getElementById("testerReadout").innerHTML =
-    `🟢 <b>กดปุ่มคีย์บอร์ด (KEYDOWN):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code> (${hasScr})`;
+  selectKey(kObj, true);
 });
 
 window.addEventListener("keyup", (e) => {
-  if(!liveTesterOn) return;
-  if(document.getElementById("editorModal").classList.contains("open")) return;
-  const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
-  if(tag === "input" || tag === "textarea" || tag === "select") return;
-
+  if(isEditorModalOpen()) return;
   const hex = BROWSER_CODE_TO_HEX[e.code];
   if(!hex) return;
-  e.preventDefault();
+  if(!isFormControlTarget(e.target)) e.preventDefault();
 
   const kObj = HEX_TO_KEY[hex];
-  if(!kObj) return;
-  kObj.el.classList.remove("live-down");
-  document.getElementById("testerReadout").innerHTML =
-    `⚪ <b>ปล่อยปุ่มคีย์บอร์ด (KEYUP):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code>`;
+  if(kObj) kObj.el.classList.remove("live-down");
 });
 
-(function bindMouseTestPad(){
-  const pad = document.getElementById("mouseTestPad");
-  if(!pad) return;
-  pad.addEventListener("contextmenu", (e) => e.preventDefault());
-  pad.addEventListener("mousedown", (e) => {
-    if(!liveTesterOn) return;
+window.addEventListener("contextmenu", (e) => {
+  if(isEditorModalOpen() || isFormControlTarget(e.target)) return;
+  if(e.target && e.target.closest && e.target.closest(".key")) return;
+  e.preventDefault();
+  closeCtxMenu();
+});
+
+window.addEventListener("mousedown", (e) => {
+  if(isEditorModalOpen()) return;
+  const hex = MOUSE_BUTTON_INDEX_TO_HEX[e.button];
+  const kObj = hex ? HEX_TO_KEY[hex] : null;
+  if(!kObj) return;
+
+  // ป้องกันปุ่มกลาง (Auto-Scroll) และปุ่มข้างเมาส์ M4/M5 (Browser Back/Forward) เด้งเปลี่ยนหน้าเว็บเสมอ
+  if(e.button === 1 || e.button === 3 || e.button === 4){
     e.preventDefault();
-    const hex = MOUSE_BUTTON_INDEX_TO_HEX[e.button];
-    const kObj = hex ? HEX_TO_KEY[hex] : null;
-    if(!kObj) return;
-    kObj.el.classList.add("live-down");
-    lastTestedKey = kObj;
-    selectKey(kObj);
-    document.getElementById("btnEditLastTested").disabled = false;
-    const hasScr = findRuleByHex(hex) ? "มี Custom Script" : "Default Pass-through";
-    document.getElementById("testerReadout").innerHTML =
-      `🟢 <b>คลิกเมาส์ (MOUSEDOWN):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code> (${hasScr})`;
-  });
-  window.addEventListener("mouseup", (e) => {
-    if(!liveTesterOn) return;
-    const hex = MOUSE_BUTTON_INDEX_TO_HEX[e.button];
-    const kObj = hex ? HEX_TO_KEY[hex] : null;
-    if(!kObj || !kObj.el.classList.contains("live-down")) return;
-    kObj.el.classList.remove("live-down");
-    document.getElementById("testerReadout").innerHTML =
-      `⚪ <b>ปล่อยคลิกเมาส์ (MOUSEUP):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code>`;
-  });
-  pad.addEventListener("wheel", (e) => {
-    if(!liveTesterOn) return;
+  }
+  if(isFormControlTarget(e.target)) return;
+
+  kObj.el.classList.add("live-down");
+  if(!isInteractiveUiClickTarget(e.target) || e.button === 1 || e.button === 3 || e.button === 4){
+    selectKey(kObj, true);
+  }
+});
+
+window.addEventListener("mouseup", (e) => {
+  if(e.button === 3 || e.button === 4){
     e.preventDefault();
-    if(e.deltaY === 0) return;
-    const hex = e.deltaY < 0 ? "F5" : "F6";
-    const kObj = HEX_TO_KEY[hex];
-    if(!kObj) return;
-    kObj.el.classList.add("live-down");
-    clearTimeout(wheelFlashTimer);
-    wheelFlashTimer = setTimeout(() => kObj.el.classList.remove("live-down"), 180);
-    lastTestedKey = kObj;
-    selectKey(kObj);
-    document.getElementById("btnEditLastTested").disabled = false;
-    document.getElementById("testerReadout").innerHTML =
-      `🟢 <b>หมุนลูกกลิ้งเมาส์ (WHEEL):</b> ชื่อในสคริปต์ <code>${kObj.name}</code> | รหัส <code>0x${hex}</code>`;
-  }, {passive: false});
-})();
+  }
+  const hex = MOUSE_BUTTON_INDEX_TO_HEX[e.button];
+  const kObj = hex ? HEX_TO_KEY[hex] : null;
+  if(kObj) kObj.el.classList.remove("live-down");
+});
+
+window.addEventListener("auxclick", (e) => {
+  if(isEditorModalOpen()) return;
+  if(e.button === 1 || e.button === 3 || e.button === 4){
+    e.preventDefault();
+  }
+});
+
+window.addEventListener("wheel", (e) => {
+  if(isEditorModalOpen() || e.deltaY === 0) return;
+  if(e.target && e.target.closest && e.target.closest(".mouse-case")){
+    e.preventDefault();
+  }
+  const hex = e.deltaY < 0 ? "F5" : "F6";
+  const kObj = HEX_TO_KEY[hex];
+  if(!kObj) return;
+  kObj.el.classList.add("live-down");
+  clearTimeout(wheelFlashTimer);
+  wheelFlashTimer = setTimeout(() => kObj.el.classList.remove("live-down"), 180);
+  if(!isFormControlTarget(e.target)){
+    selectKey(kObj, true);
+  }
+}, {passive: false});
 
 /* Context Menu */
 function openCtxMenu(e, kObj){
@@ -1497,7 +1499,6 @@ function renderDpiUI(){
   const effEl = document.getElementById("dpiEffectiveLabel");
   const badgeEl = document.getElementById("dpiScaleBadge");
   const pillEl = document.getElementById("dpiPill");
-  const cardEl = document.getElementById("mouseCardDpi");
   const stageBox = document.getElementById("dpiStageButtons");
   if(!effEl) return;
 
@@ -1513,7 +1514,6 @@ function renderDpiUI(){
   effEl.textContent = `${eff} DPI`;
   if(badgeEl) badgeEl.textContent = `${dpiState.scale_pct}% (${mult}x)`;
   if(pillEl) pillEl.textContent = `🖱️ DPI: ${eff} (${dpiState.scale_pct}%)`;
-  if(cardEl) cardEl.textContent = `${eff} DPI`;
 
   if(stageBox){
     stageBox.innerHTML = "";

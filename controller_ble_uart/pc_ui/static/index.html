@@ -11,10 +11,8 @@
   <div class="topbar">
     <div class="title-wrap">
       <h2>⌨️🖱️ ESP32-S3 KeyScript Studio — 104-Key ANSI &amp; Gaming Mouse</h2>
-      <p>คลิกขวาที่ปุ่มคีย์บอร์ดหรือเมาส์เพื่อเลือก <b>Set Script</b> | ดับเบิลคลิกเพื่อแก้ไขด่วน | รองรับสคริปต์ข้ามอุปกรณ์ Keyboard ↔ Mouse</p>
     </div>
     <div class="toolbar">
-      <button id="btnLiveTester" class="btn-tester" onclick="toggleLiveTester()">🧪 Live Tester: OFF</button>
       <button onclick="exportProfileJSON()">📤 Export .json</button>
       <button onclick="triggerImportJSON()">📥 Import .json</button>
       <input type="file" id="importFileInput" accept=".json,application/json" style="display:none;" onchange="handleImportFile(event)">
@@ -32,7 +30,6 @@
       <button class="btn-primary" id="btnSerialConnect" onclick="connectSerialPort()">🔌 Connect COM</button>
       <button class="btn-danger" id="btnSerialDisconnect" onclick="disconnectSerialPort()" disabled>⏏️ Disconnect / Release COM Port</button>
     </div>
-    <div class="serial-hint">💡 กด <b>Disconnect / Release COM Port</b> ทุกครั้งก่อนสั่ง <code>python run_build_flash.py</code></div>
   </div>
 
   <div class="status-strip">
@@ -85,7 +82,6 @@
 
     <!-- Interactive 5-Button + Wheel Gaming Mouse -->
     <div class="mouse-case">
-      <div class="mouse-hdr"><span>🖱️ GAMING MOUSE</span><small id="mouseCardDpi">1600 DPI</small></div>
       <div class="mouse-shell">
         <div class="mouse-side-rail" id="mouseSideRail"></div>
         <div class="mouse-body">
