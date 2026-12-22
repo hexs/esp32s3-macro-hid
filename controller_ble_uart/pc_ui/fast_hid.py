@@ -18,6 +18,7 @@ OP_KEY_PRESS     = 0x04  # <BB   (2B)
 OP_KEY_RELEASE   = 0x05  # <BB   (2B)
 OP_SET_VAR       = 0x06  # <BBi  (6B)
 OP_RELEASE_ALL   = 0x07  # <B    (1B)
+OP_SET_DPI       = 0x08  # <BH   (3B) pct 10..500
 
 # Common HID / Virtual Key Codes
 KEY = {
@@ -98,6 +99,11 @@ class BatchBuilder:
         self._buf += struct.pack("<B", OP_RELEASE_ALL)
         return self
 
+    def set_dpi_scale(self, pct: int):
+        pct = max(10, min(500, int(pct)))
+        self._buf += struct.pack("<BH", OP_SET_DPI, pct)
+        return self
+
     def to_frame(self) -> bytes:
         return build_frame(bytes(self._buf))
 
@@ -168,3 +174,6 @@ class FastHIDClient:
 
     def release_all(self):
         self.batch().release_all().send()
+
+    def set_dpi_scale(self, pct: int):
+        self.batch().set_dpi_scale(pct).send()

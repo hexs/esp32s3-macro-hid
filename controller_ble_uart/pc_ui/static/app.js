@@ -398,8 +398,9 @@ function deleteByHex(hex){
 function exportProfileJSON(){
   const payload = {
     app: "ESP32S3_KeyScript_Studio",
-    version: 1,
+    version: 2,
     exported_at: new Date().toISOString(),
+    dpi_config: {...dpiState},
     rules: rules.map(r => ({
       trigger: (r.trigger || "").toUpperCase(),
       key: (HEX_TO_KEY[(r.trigger || "").toUpperCase()] || {}).name || r.key || r.trigger,
@@ -459,6 +460,17 @@ function handleImportFile(ev){
       }
 
       rules = importedRules;
+      if(parsed && parsed.dpi_config && typeof parsed.dpi_config === "object"){
+        const dc = parsed.dpi_config;
+        if(typeof dc.base_dpi === "number") dpiState.base_dpi = Math.max(100, Math.min(32000, Math.round(dc.base_dpi)));
+        if(typeof dc.scale_pct === "number") dpiState.scale_pct = clampDpiPctJS(dc.scale_pct);
+        if(Array.isArray(dc.stages) && dc.stages.length >= 1 && dc.stages.length <= 5){
+          dpiState.stages = dc.stages.map(clampDpiPctJS);
+        }
+        if(typeof dc.active_stage === "number") dpiState.active_stage = dc.active_stage;
+        renderDpiUI();
+        if(serialConnected) applyDpiConfig(true);
+      }
       markDirty(true);
       refreshUI();
       showBanner(`นำเข้าโปรไฟล์สำเร็จ (${rules.length} ปุ่ม) — กด "บันทึกลงบอร์ด" เพื่อเขียนลง NVS Flash`, false);
@@ -893,6 +905,18 @@ function validateKeyScriptJS(src){
         return {ok:false, bytes, err:`บรรทัด ${lineNo}: ค่า mouse_wheel ต้องเป็นจำนวนเต็มในช่วง -127..127`};
       }
       counts[cur] += 1;
+    } else if(cmd === "mouse_dpi" && parts.length === 2){
+      if(/^-?\d+$/.test(parts[1])){
+        const p = Number(parts[1]);
+        if(p < 10 || p > 500){
+          return {ok:false, bytes, err:`บรรทัด ${lineNo}: ค่า mouse_dpi ต้องอยู่ระหว่าง 10..500 (%)`};
+        }
+      } else if(!IDENT_RE.test(parts[1])){
+        return {ok:false, bytes, err:`บรรทัด ${lineNo}: ค่า mouse_dpi \x27${parts[1]}\x27 ต้องเป็นตัวเลข 10..500 หรือชื่อตัวแปร`};
+      }
+      counts[cur] += 1;
+    } else if((cmd === "dpi_next" || cmd === "dpi_prev") && parts.length === 1){
+      counts[cur] += 1;
     } else {
       return {ok:false, bytes, err:`บรรทัด ${lineNo}: ไม่รู้จักคำสั่ง '${s}'`};
     }
@@ -1039,6 +1063,21 @@ on_press:
 
 on_release:
     release ${holdBtn}`;
+  } else if(kind === "sniper"){
+    editorEl.value =
+`# โหมด Sniper: กดปุ่มนี้ค้างเพื่อลดความไวเมาส์เหลือ 40% พอปล่อยปุ่มกลับเป็น 100%
+on_press:
+    mouse_dpi 40
+    print "Sniper DPI: 40%"
+
+on_release:
+    mouse_dpi 100
+    print "Normal DPI: 100%"`;
+  } else if(kind === "dpi_cycle"){
+    editorEl.value =
+`# กดเพื่อวนเปลี่ยนระดับ DPI Stage ถัดไป (แสดงค่า DPI ออก Live Console)
+on_press:
+    dpi_next`;
   } else if(kind === "counter"){
     const target = isWheel ? "A" : k;
     editorEl.value =
@@ -1177,6 +1216,7 @@ function saveAllToESP(){
 }
 
 function loadFromESP(silent){
+  if(typeof loadDpiFromESP === "function") loadDpiFromESP();
   fetch("/api/get")
   .then(r => r.json())
   .then(data => {
@@ -1221,6 +1261,7 @@ function pollBoardStatus(forceNow = true){
     if(typeof st.free_heap === "number"){
       document.getElementById("ramPill").textContent = `Free RAM: ${(st.free_heap / 1024).toFixed(1)} KB`;
     }
+    syncDpiStateFromBackend(st);
   })
   .catch(() => {})
   .finally(() => {
@@ -1237,7 +1278,7 @@ let consolePollTimer = null;
 let consoleIdleStreak = 0;
 
 function hasAnyPrintRule(){
-  return rules.some(r => /(^|\s)print(\s|$)/im.test(r.script || ""));
+  return rules.some(r => /(^|\s)(print|dpi_next|dpi_prev)(\s|$)/im.test(r.script || ""));
 }
 
 function scheduleNextLogPoll(delayMs){
@@ -1431,3 +1472,162 @@ async function disconnectSerialPort(){
 }
 
 refreshComPorts();
+/* ================= Mouse DPI & Sub-Pixel Sensitivity Controller ================= */
+let dpiState = {
+  base_dpi: 1600,
+  scale_pct: 100,
+  active_stage: 2,
+  stages: [50, 75, 100, 150, 200]
+};
+let dpiEditingBusy = false;
+
+function clampDpiPctJS(v){
+  const n = Math.round(Number(v) || 100);
+  return Math.max(10, Math.min(500, n));
+}
+
+function calcEffectiveDpi(base, pct){
+  return Math.round((Number(base || 1600) * Number(pct || 100)) / 100);
+}
+
+function renderDpiUI(){
+  const baseEl = document.getElementById("dpiBaseInput");
+  const sliderEl = document.getElementById("dpiScaleSlider");
+  const numEl = document.getElementById("dpiScaleInput");
+  const effEl = document.getElementById("dpiEffectiveLabel");
+  const badgeEl = document.getElementById("dpiScaleBadge");
+  const pillEl = document.getElementById("dpiPill");
+  const cardEl = document.getElementById("mouseCardDpi");
+  const stageBox = document.getElementById("dpiStageButtons");
+  if(!effEl) return;
+
+  const eff = calcEffectiveDpi(dpiState.base_dpi, dpiState.scale_pct);
+  const mult = (dpiState.scale_pct / 100).toFixed(2);
+
+  if(baseEl && document.activeElement !== baseEl) baseEl.value = String(dpiState.base_dpi);
+  if(sliderEl && document.activeElement !== sliderEl){
+    sliderEl.value = String(Math.max(10, Math.min(300, dpiState.scale_pct)));
+  }
+  if(numEl && document.activeElement !== numEl) numEl.value = String(dpiState.scale_pct);
+
+  effEl.textContent = `${eff} DPI`;
+  if(badgeEl) badgeEl.textContent = `${dpiState.scale_pct}% (${mult}x)`;
+  if(pillEl) pillEl.textContent = `🖱️ DPI: ${eff} (${dpiState.scale_pct}%)`;
+  if(cardEl) cardEl.textContent = `${eff} DPI`;
+
+  if(stageBox){
+    stageBox.innerHTML = "";
+    dpiState.stages.forEach((pct, idx) => {
+      const stEff = calcEffectiveDpi(dpiState.base_dpi, pct);
+      const btn = document.createElement("button");
+      const isAct = (dpiState.scale_pct === pct);
+      btn.className = "dpi-stage-btn" + (isAct ? " active" : "");
+      btn.textContent = `S${idx + 1}: ${stEff} (${pct}%)`;
+      btn.onclick = () => selectDpiStage(idx);
+      stageBox.appendChild(btn);
+    });
+  }
+}
+
+function syncDpiStateFromBackend(d){
+  if(!d || typeof d.dpi_scale_pct !== "number" || dpiEditingBusy) return;
+  dpiState.scale_pct = clampDpiPctJS(d.dpi_scale_pct);
+  if(typeof d.base_dpi === "number" && d.base_dpi >= 100) dpiState.base_dpi = d.base_dpi;
+  if(Array.isArray(d.stages) && d.stages.length >= 1) dpiState.stages = d.stages.map(clampDpiPctJS);
+  if(typeof d.active_stage === "number") dpiState.active_stage = d.active_stage;
+  renderDpiUI();
+}
+
+function onDpiBaseChange(){
+  const el = document.getElementById("dpiBaseInput");
+  dpiState.base_dpi = Math.max(100, Math.min(32000, Math.round(Number(el.value) || 1600)));
+  el.value = String(dpiState.base_dpi);
+  renderDpiUI();
+}
+
+function onDpiSliderInput(val){
+  dpiState.scale_pct = clampDpiPctJS(val);
+  const numEl = document.getElementById("dpiScaleInput");
+  if(numEl) numEl.value = String(dpiState.scale_pct);
+  renderDpiUI();
+}
+
+function onDpiNumberChange(val){
+  dpiState.scale_pct = clampDpiPctJS(val);
+  renderDpiUI();
+}
+
+function selectDpiStage(idx){
+  if(idx < 0 || idx >= dpiState.stages.length) return;
+  dpiState.active_stage = idx;
+  dpiState.scale_pct = clampDpiPctJS(dpiState.stages[idx]);
+  renderDpiUI();
+  applyDpiConfig(true);
+}
+
+function editDpiStagesPrompt(){
+  const raw = prompt("กำหนดค่าความไว % ของแต่ละ Stage (1–5 ระดับ คั่นด้วย , ช่วง 10..500):", dpiState.stages.join(", "));
+  if(raw === null) return;
+  const parts = raw.split(",").map(s => s.trim()).filter(Boolean);
+  if(parts.length < 1 || parts.length > 5){
+    alert("กรุณาระบุจำนวนระดับระหว่าง 1 ถึง 5 ค่าครับ");
+    return;
+  }
+  const parsed = [];
+  for(const p of parts){
+    const n = Number(p);
+    if(!Number.isFinite(n) || n < 10 || n > 500){
+      alert(`ค่า '${p}' ไม่ถูกต้อง (ต้องเป็นตัวเลข 10..500)`);
+      return;
+    }
+    parsed.push(Math.round(n));
+  }
+  dpiState.stages = parsed;
+  if(dpiState.active_stage >= parsed.length) dpiState.active_stage = 0;
+  dpiState.scale_pct = parsed[dpiState.active_stage];
+  renderDpiUI();
+  applyDpiConfig(true);
+}
+
+async function loadDpiFromESP(){
+  try {
+    const r = await fetch("/api/dpi");
+    if(!r.ok) return;
+    const data = await r.json();
+    if(data && data.ok) syncDpiStateFromBackend(data);
+  } catch(_e){}
+}
+
+async function applyDpiConfig(saveToNvs){
+  dpiEditingBusy = true;
+  try {
+    const r = await fetch("/api/dpi", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        base_dpi: dpiState.base_dpi,
+        scale_pct: dpiState.scale_pct,
+        stages: dpiState.stages,
+        active_stage: dpiState.active_stage,
+        save: Boolean(saveToNvs)
+      })
+    });
+    const data = await r.json();
+    if(!r.ok || !data.ok) throw new Error((data && data.err) || "ตั้งค่า DPI ไม่สำเร็จ");
+    dpiEditingBusy = false;
+    syncDpiStateFromBackend(data);
+    const eff = calcEffectiveDpi(dpiState.base_dpi, dpiState.scale_pct);
+    showBanner(
+      saveToNvs
+        ? `บันทึกค่า DPI ลงบอร์ดสำเร็จ: ${eff} DPI (${dpiState.scale_pct}%)`
+        : `อัปเดตความไวเมาส์สดแล้ว: ${eff} DPI (${dpiState.scale_pct}% — ยังไม่บันทึกลง Flash)`,
+      false
+    );
+  } catch(err){
+    dpiEditingBusy = false;
+    showBanner("ตั้งค่า DPI ไม่สำเร็จ: " + err.message, true);
+  }
+}
+
+renderDpiUI();
+loadDpiFromESP();

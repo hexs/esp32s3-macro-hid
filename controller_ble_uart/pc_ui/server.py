@@ -230,6 +230,29 @@ def api_status():
             {"serial_connected": True, "ble_connected": False, "port": bridge.port_name, "err": str(exc)}), 504
 
 
+@app.route("/api/dpi", methods=["GET", "POST"])
+def api_dpi():
+    if not bridge.is_connected():
+        return jsonify({"ok": False, "err": "ยังไม่ได้เชื่อมต่อพอร์ต COM"}), 503
+    if request.method == "GET":
+        try:
+            rsp = bridge.send_cmd("GET_DPI", timeout=2.5)
+            return jsonify(rsp)
+        except Exception as exc:
+            return jsonify({"ok": False, "err": str(exc)}), 504
+    try:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "err": "JSON payload must be an object"}), 400
+        compact = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+        rsp = bridge.send_cmd(f"SET_DPI {compact}", timeout=3.5)
+        if not rsp.get("ok"):
+            return jsonify(rsp), 400
+        return jsonify(rsp)
+    except Exception as exc:
+        return jsonify({"ok": False, "err": str(exc)}), 500
+
+
 @app.route("/api/fast", methods=["POST"])
 def api_fast():
     if not bridge.is_connected():

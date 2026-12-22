@@ -76,7 +76,9 @@ typedef enum {
     OP_CMP_REG_JFALSE = 16, // arg8 = (cmp_op << 5) | var1_idx, arg16 = target_pc, imm32 = var2_idx
     OP_PRINT_VAR = 17,      // arg8 = var_idx
     OP_PRINT_STR = 18,      // arg8 = str_idx
-    OP_PRINT_STR_VAR = 19   // arg8 = str_idx, arg16 = var_idx
+    OP_PRINT_STR_VAR = 19,  // arg8 = str_idx, arg16 = var_idx
+    OP_MOUSE_DPI = 20,      // arg8 = 0:imm_pct(arg16), 1:var_pct(arg16=var_idx)
+    OP_DPI_STEP = 21        // arg8 = (uint8_t)(int8_t)delta (+1=next, -1=prev)
 } vm_opcode_t;
 
 typedef enum {
@@ -1028,6 +1030,34 @@ static bool compile_keyscript(const char *src, key_script_rule_t *rule, vm_symta
                 return false;
             }
             cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_WHEEL, (uint8_t)(int8_t)w, 0, 0};
+        } else if (n == 2 && strcasecmp(cmd, "mouse_dpi") == 0) {
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
+            int pct = 0;
+            if (parse_strict_int(arg1, 10, 500, &pct)) {
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_DPI, 0, (uint16_t)pct, 0};
+            } else {
+                int32_t dummy_i32 = 0;
+                if (parse_strict_int32(arg1, &dummy_i32)) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: mouse_dpi must be in 10..500 (%%)", line_no);
+                    return false;
+                }
+                uint8_t vidx = 0;
+                if (!get_or_add_var(sym, arg1, &vidx)) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Line %d: Invalid mouse_dpi value or variable '%s'", line_no, arg1);
+                    return false;
+                }
+                cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_MOUSE_DPI, 1, (uint16_t)vidx, 0};
+            }
+        } else if (n == 1 && (strcasecmp(cmd, "dpi_next") == 0 || strcasecmp(cmd, "dpi_prev") == 0)) {
+            if (cur_prog->len >= MAX_VM_OPS) {
+                if (err_buf) snprintf(err_buf, err_sz, "Line %d: Too many instructions", line_no);
+                return false;
+            }
+            int8_t dir = (strcasecmp(cmd, "dpi_next") == 0) ? 1 : -1;
+            cur_prog->ops[cur_prog->len++] = (vm_op_t){OP_DPI_STEP, (uint8_t)dir, 0, 0};
         } else {
             if (err_buf) snprintf(err_buf, err_sz, "Line %d: Unknown command '%s'", line_no, s);
             return false;
@@ -1062,6 +1092,83 @@ static int32_t s_acc_wheel = 0;
 static uint8_t s_last_sent_mouse_btns = 0;
 static bool s_force_mouse_sync = false;
 static TaskHandle_t s_ble_mouse_tx_task_handle = NULL;
+
+#define DPI_MIN_PCT       10
+#define DPI_MAX_PCT       500
+#define DPI_MAX_STAGES    5
+#define DPI_CFG_MAGIC     0x44504931UL
+
+typedef struct {
+    uint32_t magic;
+    uint16_t scale_x_pct;
+    uint16_t scale_y_pct;
+    uint16_t base_dpi;
+    uint8_t stage_count;
+    uint8_t active_stage;
+    uint16_t stages[DPI_MAX_STAGES];
+} mouse_dpi_cfg_t;
+
+static mouse_dpi_cfg_t s_dpi_cfg = {
+    .magic = DPI_CFG_MAGIC,
+    .scale_x_pct = 100,
+    .scale_y_pct = 100,
+    .base_dpi = 1600,
+    .stage_count = 5,
+    .active_stage = 2,
+    .stages = {50, 75, 100, 150, 200}
+};
+static int32_t s_dpi_rem_x = 0;
+static int32_t s_dpi_rem_y = 0;
+
+static inline uint16_t clamp_dpi_pct(int32_t v) {
+    if (v < DPI_MIN_PCT) return DPI_MIN_PCT;
+    if (v > DPI_MAX_PCT) return DPI_MAX_PCT;
+    return (uint16_t)v;
+}
+
+static inline int16_t clamp_int16(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32767) return -32767;
+    return (int16_t)v;
+}
+
+static void set_runtime_dpi_pct(int32_t pct_x, int32_t pct_y) {
+    uint16_t cx = clamp_dpi_pct(pct_x);
+    uint16_t cy = clamp_dpi_pct(pct_y);
+    portENTER_CRITICAL(&s_state_mux);
+    s_dpi_cfg.scale_x_pct = cx;
+    s_dpi_cfg.scale_y_pct = cy;
+    s_dpi_rem_x = 0;
+    s_dpi_rem_y = 0;
+    if (cx == cy) {
+        for (uint8_t i = 0; i < s_dpi_cfg.stage_count; i++) {
+            if (s_dpi_cfg.stages[i] == cx) { s_dpi_cfg.active_stage = i; break; }
+        }
+    }
+    portEXIT_CRITICAL(&s_state_mux);
+}
+
+static uint16_t step_runtime_dpi_stage(int8_t dir, uint8_t *out_stage, uint16_t *out_eff_dpi) {
+    uint16_t pct = 100, base = 1600;
+    uint8_t stg = 0;
+    portENTER_CRITICAL(&s_state_mux);
+    uint8_t cnt = (s_dpi_cfg.stage_count >= 1 && s_dpi_cfg.stage_count <= DPI_MAX_STAGES) ? s_dpi_cfg.stage_count : 1;
+    int next_idx = (int)s_dpi_cfg.active_stage + (int)dir;
+    while (next_idx < 0) next_idx += cnt;
+    next_idx %= cnt;
+    s_dpi_cfg.active_stage = (uint8_t)next_idx;
+    pct = clamp_dpi_pct(s_dpi_cfg.stages[next_idx]);
+    s_dpi_cfg.scale_x_pct = pct;
+    s_dpi_cfg.scale_y_pct = pct;
+    s_dpi_rem_x = 0;
+    s_dpi_rem_y = 0;
+    stg = (uint8_t)next_idx;
+    base = s_dpi_cfg.base_dpi;
+    portEXIT_CRITICAL(&s_state_mux);
+    if (out_stage) *out_stage = stg;
+    if (out_eff_dpi) *out_eff_dpi = (uint16_t)(((uint32_t)base * pct + 50U) / 100U);
+    return pct;
+}
 
 static esp_timer_handle_t s_tx_pace_timer = NULL;
 static esp_timer_handle_t s_tx_retry_timer = NULL;
@@ -1341,6 +1448,8 @@ static void reset_mouse_states(void) {
     s_acc_dx = 0;
     s_acc_dy = 0;
     s_acc_wheel = 0;
+    s_dpi_rem_x = 0;
+    s_dpi_rem_y = 0;
     portEXIT_CRITICAL(&s_state_mux);
     sync_virtual_mouse_ble(0, 0, 0, true);
 }
@@ -1570,6 +1679,30 @@ static int32_t vm_exec_one_op(const vm_op_t *ops, uint8_t len, uint8_t *pc_ptr, 
         const char *prefix = (ins.arg8 < s_symtab.print_count) ? s_symtab.print_pool[ins.arg8] : "";
         snprintf(buf, sizeof(buf), "%s %ld", prefix, (long)v);
         vm_log_push(trigger_key, buf);
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_MOUSE_DPI: {
+        int32_t pct = (int32_t)ins.arg16;
+        if (ins.arg8 == 1) {
+            pct = 100;
+            if (ins.arg16 < MAX_VM_VARS) {
+                portENTER_CRITICAL(&s_state_mux);
+                pct = s_vm_vars[ins.arg16];
+                portEXIT_CRITICAL(&s_state_mux);
+            }
+        }
+        set_runtime_dpi_pct(pct, pct);
+        (*pc_ptr)++;
+        return 0;
+    }
+    case OP_DPI_STEP: {
+        uint8_t stg = 0;
+        uint16_t eff_dpi = 0;
+        uint16_t pct = step_runtime_dpi_stage((int8_t)ins.arg8, &stg, &eff_dpi);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "DPI Stage %u: %u DPI (%u%%)", (unsigned)(stg + 1U), (unsigned)eff_dpi, (unsigned)pct);
+        vm_log_push(trigger_key, msg);
         (*pc_ptr)++;
         return 0;
     }
@@ -1960,6 +2093,8 @@ static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, i
         s_acc_dx = 0;
         s_acc_dy = 0;
         s_acc_wheel = 0;
+        s_dpi_rem_x = 0;
+        s_dpi_rem_y = 0;
         portEXIT_CRITICAL(&s_state_mux);
         ESP_LOGW(TAG, "Bluetooth Disconnected! Restarting Advertising...");
         esp_ble_gap_start_advertising(&s_ble_adv_params);
@@ -2024,7 +2159,45 @@ static void init_ble_hid(void) {
 #define NVS_NAMESPACE     "remap_cfg"
 #define NVS_KEY_JSON_OLD  "scripts_v1"
 #define NVS_KEY_BLOB      "scripts_b1"
+#define NVS_KEY_DPI_CFG   "dpi_cfg_v1"
 #define MAX_NVS_PAYLOAD   12288
+
+static esp_err_t save_dpi_cfg_to_nvs(void) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    mouse_dpi_cfg_t snap;
+    portENTER_CRITICAL(&s_state_mux);
+    snap = s_dpi_cfg;
+    portEXIT_CRITICAL(&s_state_mux);
+    snap.magic = DPI_CFG_MAGIC;
+    err = nvs_set_blob(handle, NVS_KEY_DPI_CFG, &snap, sizeof(snap));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
+static bool load_dpi_cfg_from_nvs(void) {
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
+    mouse_dpi_cfg_t tmp = {0};
+    size_t sz = sizeof(tmp);
+    esp_err_t err = nvs_get_blob(handle, NVS_KEY_DPI_CFG, &tmp, &sz);
+    nvs_close(handle);
+    if (err != ESP_OK || sz != sizeof(tmp) || tmp.magic != DPI_CFG_MAGIC) return false;
+    if (tmp.stage_count < 1 || tmp.stage_count > DPI_MAX_STAGES) tmp.stage_count = 5;
+    if (tmp.active_stage >= tmp.stage_count) tmp.active_stage = 0;
+    if (tmp.base_dpi < 100 || tmp.base_dpi > 32000) tmp.base_dpi = 1600;
+    tmp.scale_x_pct = clamp_dpi_pct(tmp.scale_x_pct);
+    tmp.scale_y_pct = clamp_dpi_pct(tmp.scale_y_pct);
+    for (uint8_t i = 0; i < tmp.stage_count; i++) tmp.stages[i] = clamp_dpi_pct(tmp.stages[i]);
+    portENTER_CRITICAL(&s_state_mux);
+    s_dpi_cfg = tmp;
+    s_dpi_rem_x = 0;
+    s_dpi_rem_y = 0;
+    portEXIT_CRITICAL(&s_state_mux);
+    return true;
+}
 
 static bool apply_rules_from_json(const char *json_str, char *err_buf, size_t err_sz) {
     if (err_buf && err_sz > 0) err_buf[0] = '\0';
@@ -2270,6 +2443,127 @@ static void uart_handle_cmd_get(void) {
     cJSON_Delete(rsp);
 }
 
+static void append_dpi_fields_to_json(cJSON *obj) {
+    mouse_dpi_cfg_t snap;
+    portENTER_CRITICAL(&s_state_mux);
+    snap = s_dpi_cfg;
+    portEXIT_CRITICAL(&s_state_mux);
+    uint32_t eff_x = ((uint32_t)snap.base_dpi * snap.scale_x_pct + 50U) / 100U;
+    uint32_t eff_y = ((uint32_t)snap.base_dpi * snap.scale_y_pct + 50U) / 100U;
+    cJSON_AddNumberToObject(obj, "dpi_scale_pct", snap.scale_x_pct);
+    cJSON_AddNumberToObject(obj, "dpi_scale_x_pct", snap.scale_x_pct);
+    cJSON_AddNumberToObject(obj, "dpi_scale_y_pct", snap.scale_y_pct);
+    cJSON_AddNumberToObject(obj, "base_dpi", snap.base_dpi);
+    cJSON_AddNumberToObject(obj, "effective_dpi", (double)eff_x);
+    cJSON_AddNumberToObject(obj, "effective_dpi_y", (double)eff_y);
+    cJSON_AddNumberToObject(obj, "active_stage", snap.active_stage);
+    cJSON *st_arr = cJSON_AddArrayToObject(obj, "stages");
+    for (uint8_t i = 0; i < snap.stage_count && i < DPI_MAX_STAGES; i++) {
+        cJSON_AddItemToArray(st_arr, cJSON_CreateNumber(snap.stages[i]));
+    }
+}
+
+static void uart_handle_cmd_get_dpi(void) {
+    cJSON *rsp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(rsp, "ok", true);
+    cJSON_AddStringToObject(rsp, "cmd", "get_dpi");
+    append_dpi_fields_to_json(rsp);
+    uart_send_prefixed_json("@RSP:", rsp);
+    cJSON_Delete(rsp);
+}
+
+static void uart_handle_cmd_set_dpi(const char *payload) {
+    if (!payload || payload[0] == '\0') {
+        uart_send_error_rsp("set_dpi", "Empty SET_DPI payload");
+        return;
+    }
+    bool save_nvs = true;
+    int simple_pct = 0;
+    if (parse_strict_int(payload, DPI_MIN_PCT, DPI_MAX_PCT, &simple_pct)) {
+        set_runtime_dpi_pct(simple_pct, simple_pct);
+    } else {
+        cJSON *root = cJSON_Parse(payload);
+        if (!cJSON_IsObject(root)) {
+            cJSON_Delete(root);
+            uart_send_error_rsp("set_dpi", "SET_DPI expects integer 10..500 or JSON object");
+            return;
+        }
+        mouse_dpi_cfg_t next_cfg;
+        portENTER_CRITICAL(&s_state_mux);
+        next_cfg = s_dpi_cfg;
+        portEXIT_CRITICAL(&s_state_mux);
+
+        cJSON *j_base = cJSON_GetObjectItem(root, "base_dpi");
+        if (cJSON_IsNumber(j_base) && j_base->valueint >= 100 && j_base->valueint <= 32000) {
+            next_cfg.base_dpi = (uint16_t)j_base->valueint;
+        }
+        cJSON *j_stages = cJSON_GetObjectItem(root, "stages");
+        if (cJSON_IsArray(j_stages)) {
+            int n = cJSON_GetArraySize(j_stages);
+            if (n >= 1 && n <= DPI_MAX_STAGES) {
+                next_cfg.stage_count = (uint8_t)n;
+                for (int i = 0; i < n; i++) {
+                    cJSON *it = cJSON_GetArrayItem(j_stages, i);
+                    if (cJSON_IsNumber(it)) next_cfg.stages[i] = clamp_dpi_pct(it->valueint);
+                }
+            }
+        }
+        cJSON *j_act = cJSON_GetObjectItem(root, "active_stage");
+        bool stage_selected = false;
+        if (cJSON_IsNumber(j_act) && j_act->valueint >= 0 && j_act->valueint < next_cfg.stage_count) {
+            next_cfg.active_stage = (uint8_t)j_act->valueint;
+            stage_selected = true;
+        }
+        cJSON *j_scale = cJSON_GetObjectItem(root, "scale_pct");
+        cJSON *j_sx = cJSON_GetObjectItem(root, "scale_x_pct");
+        cJSON *j_sy = cJSON_GetObjectItem(root, "scale_y_pct");
+        if (cJSON_IsNumber(j_scale)) {
+            uint16_t sp = clamp_dpi_pct(j_scale->valueint);
+            next_cfg.scale_x_pct = sp;
+            next_cfg.scale_y_pct = sp;
+        } else if (stage_selected) {
+            uint16_t sp = clamp_dpi_pct(next_cfg.stages[next_cfg.active_stage]);
+            next_cfg.scale_x_pct = sp;
+            next_cfg.scale_y_pct = sp;
+        }
+        if (cJSON_IsNumber(j_sx)) next_cfg.scale_x_pct = clamp_dpi_pct(j_sx->valueint);
+        if (cJSON_IsNumber(j_sy)) next_cfg.scale_y_pct = clamp_dpi_pct(j_sy->valueint);
+
+        if (next_cfg.active_stage >= next_cfg.stage_count) next_cfg.active_stage = 0;
+        if (next_cfg.scale_x_pct == next_cfg.scale_y_pct) {
+            for (uint8_t i = 0; i < next_cfg.stage_count; i++) {
+                if (next_cfg.stages[i] == next_cfg.scale_x_pct) { next_cfg.active_stage = i; break; }
+            }
+        }
+        cJSON *j_save = cJSON_GetObjectItem(root, "save");
+        if (cJSON_IsBool(j_save)) save_nvs = cJSON_IsTrue(j_save);
+        cJSON_Delete(root);
+
+        portENTER_CRITICAL(&s_state_mux);
+        s_dpi_cfg = next_cfg;
+        s_dpi_rem_x = 0;
+        s_dpi_rem_y = 0;
+        portEXIT_CRITICAL(&s_state_mux);
+    }
+
+    if (save_nvs) {
+        esp_err_t err = save_dpi_cfg_to_nvs();
+        if (err != ESP_OK) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "DPI NVS save failed: %s", esp_err_to_name(err));
+            uart_send_error_rsp("set_dpi", msg);
+            return;
+        }
+    }
+    cJSON *rsp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(rsp, "ok", true);
+    cJSON_AddStringToObject(rsp, "cmd", "set_dpi");
+    cJSON_AddBoolToObject(rsp, "saved", save_nvs);
+    append_dpi_fields_to_json(rsp);
+    uart_send_prefixed_json("@RSP:", rsp);
+    cJSON_Delete(rsp);
+}
+
 static void uart_handle_cmd_status(void) {
     cJSON *rsp = cJSON_CreateObject();
     cJSON_AddBoolToObject(rsp, "ok", true);
@@ -2279,6 +2573,7 @@ static void uart_handle_cmd_status(void) {
     cJSON_AddNumberToObject(rsp, "max_rules", MAX_SCRIPT_RULES);
     cJSON_AddNumberToObject(rsp, "max_nvs_bytes", MAX_NVS_PAYLOAD);
     cJSON_AddNumberToObject(rsp, "free_heap", (double)esp_get_free_heap_size());
+    append_dpi_fields_to_json(rsp);
     uart_send_prefixed_json("@RSP:", rsp);
     cJSON_Delete(rsp);
 }
@@ -2358,12 +2653,18 @@ static void uart_handle_line(char *line) {
         cJSON_AddStringToObject(rsp, "cmd", "clear_logs");
         uart_send_prefixed_json("@RSP:", rsp);
         cJSON_Delete(rsp);
+    } else if (strcasecmp(cmd, "GET_DPI") == 0) {
+        uart_handle_cmd_get_dpi();
+    } else if (strncasecmp(cmd, "SET_DPI ", 8) == 0) {
+        char *payload = cmd + 8;
+        while (*payload == ' ' || *payload == '\t') payload++;
+        uart_handle_cmd_set_dpi(payload);
     } else if (strncasecmp(cmd, "SAVE ", 5) == 0) {
         char *payload = cmd + 5;
         while (*payload == ' ' || *payload == '\t') payload++;
         uart_handle_cmd_save(payload);
     } else {
-        uart_send_error_rsp("unknown", "Unknown @CMD verb (use GET, SAVE, STATUS, CLEAR_LOGS)");
+        uart_send_error_rsp("unknown", "Unknown @CMD verb (use GET, SAVE, STATUS, GET_DPI, SET_DPI, CLEAR_LOGS)");
     }
 }
 
@@ -2395,6 +2696,7 @@ static void uart_print_task(void *arg) {
 #define BIN_OP_KEY_RELEASE    0x05 // [05][vcode]                      (2B)
 #define BIN_OP_SET_VAR        0x06 // [06][var_idx][b0][b1][b2][b3]    (6B)
 #define BIN_OP_RELEASE_ALL    0x07 // [07]                             (1B)
+#define BIN_OP_SET_DPI        0x08 // [08][pct_lo][pct_hi]             (3B)
 
 static QueueHandle_t s_uart_evt_queue = NULL;
 static QueueHandle_t s_uart_cmd_queue = NULL;
@@ -2477,12 +2779,25 @@ static void execute_binary_frame(const uint8_t *payload, uint8_t len) {
             s_acc_dx = 0;
             s_acc_dy = 0;
             s_acc_wheel = 0;
+            s_dpi_rem_x = 0;
+            s_dpi_rem_y = 0;
             sum_dx = 0;
             sum_dy = 0;
             sum_wheel = 0;
             kbd_changed = true;
             mouse_btn_changed = true;
             panic_reset = true;
+            break;
+        case BIN_OP_SET_DPI:
+            if (i + 2 <= len) {
+                uint16_t raw_pct = (uint16_t)payload[i] | ((uint16_t)payload[i + 1] << 8);
+                uint16_t cp = clamp_dpi_pct((int32_t)raw_pct);
+                s_dpi_cfg.scale_x_pct = cp;
+                s_dpi_cfg.scale_y_pct = cp;
+                s_dpi_rem_x = 0;
+                s_dpi_rem_y = 0;
+                i += 2;
+            } else { i = len; }
             break;
         default:
             i = len; // Unknown opcode -> abort remainder of frame safely
@@ -2843,9 +3158,22 @@ static void process_mouse_report(const uint8_t *const data, const size_t length)
         }
     }
 
-    // 4. ส่งการขยับเมาส์ (dx, dy) ลูกกลิ้งที่เหลือ และปุ่มเมาส์ที่ไม่ได้ผูกสคริปต์ออกทาง BLE
-    if (dx != 0 || dy != 0 || out_wheel != 0 || unscripted_btn_changed) {
-        sync_virtual_mouse_ble(dx, dy, out_wheel, false);
+    // 4. คำนวณ Sub-Pixel Fixed-Point DPI Scaling เฉพาะระยะเมาส์จริงจาก USB (ไม่กระทบสคริปต์ mouse_move)
+    int16_t scaled_dx = 0, scaled_dy = 0;
+    if (dx != 0 || dy != 0) {
+        portENTER_CRITICAL(&s_state_mux);
+        int32_t tot_x = (int32_t)dx * (int32_t)s_dpi_cfg.scale_x_pct + s_dpi_rem_x;
+        int32_t tot_y = (int32_t)dy * (int32_t)s_dpi_cfg.scale_y_pct + s_dpi_rem_y;
+        scaled_dx = clamp_int16(tot_x / 100);
+        scaled_dy = clamp_int16(tot_y / 100);
+        s_dpi_rem_x = tot_x % 100;
+        s_dpi_rem_y = tot_y % 100;
+        portEXIT_CRITICAL(&s_state_mux);
+    }
+
+    // 5. ส่งการขยับเมาส์ (scaled_dx, scaled_dy) ลูกกลิ้งที่เหลือ และปุ่มเมาส์ที่ไม่ได้ผูกสคริปต์ออกทาง BLE
+    if (scaled_dx != 0 || scaled_dy != 0 || out_wheel != 0 || unscripted_btn_changed) {
+        sync_virtual_mouse_ble(scaled_dx, scaled_dy, out_wheel, false);
     }
 }
 
@@ -3009,7 +3337,14 @@ void app_main(void) {
     };
     ESP_ERROR_CHECK(hid_host_install(&hid_host_driver_config));
 
-    // 5. โหลดค่า KeyScript จาก NVS Flash (หากไม่มี ทุกปุ่มจะทำงานเป็น Default Pass-through)
+    // 5. โหลดค่า DPI เมาส์และ KeyScript จาก NVS Flash
+    if (load_dpi_cfg_from_nvs()) {
+        ESP_LOGI(TAG, "Loaded Mouse DPI Config: %u%% (Base %u DPI, Stage %u/%u)",
+                 (unsigned)s_dpi_cfg.scale_x_pct, (unsigned)s_dpi_cfg.base_dpi,
+                 (unsigned)(s_dpi_cfg.active_stage + 1U), (unsigned)s_dpi_cfg.stage_count);
+    } else {
+        ESP_LOGI(TAG, "Using default Mouse DPI Config: 100%% (Base 1600 DPI)");
+    }
     if (load_rules_from_nvs()) {
         ESP_LOGI(TAG, "Loaded %u KeyScript rule(s) from NVS Flash", s_rules_count);
     } else {

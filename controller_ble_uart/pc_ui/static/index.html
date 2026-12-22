@@ -39,6 +39,7 @@
     <div class="strip-left">
       <span class="pill" id="blePill"><span class="dot"></span><span id="bleText">BLE: กำลังเช็ค...</span></span>
       <span class="pill" id="ramPill">RAM: -- KB</span>
+      <span class="pill dpi-pill" id="dpiPill" title="ความไวเมาส์ปัจจุบันบน ESP32-S3">🖱️ DPI: 1600 (100%)</span>
       <span class="pill" id="ruleCountBadge">ปุ่มที่มีสคริปต์: 0 / 32</span>
       <span class="pill dirty" id="dirtyBadge" style="display:none;">⚠️ มีการแก้ไขที่ยังไม่บันทึกลงบอร์ด</span>
     </div>
@@ -84,6 +85,7 @@
 
     <!-- Interactive 5-Button + Wheel Gaming Mouse -->
     <div class="mouse-case">
+      <div class="mouse-hdr"><span>🖱️ GAMING MOUSE</span><small id="mouseCardDpi">1600 DPI</small></div>
       <div class="mouse-shell">
         <div class="mouse-side-rail" id="mouseSideRail"></div>
         <div class="mouse-body">
@@ -102,6 +104,43 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Mouse DPI & Sub-Pixel Sensitivity Controller -->
+  <div class="dpi-panel" id="dpiPanel">
+    <div class="dpi-hdr">
+      <div>
+        <h3>🎯 Mouse DPI &amp; Sub-Pixel Sensitivity Scaler</h3>
+        <small>ตั้งค่า DPI ที่ตัวเมาส์จริงไว้สูงคงที่ (เช่น 1600 / 3200) แล้วให้ ESP32-S3 ปรับสเกลแบบเก็บเศษทศนิยมไร้ระยะตกหล่น</small>
+      </div>
+      <div class="dpi-readout-box">
+        <span class="dpi-eff-val" id="dpiEffectiveLabel">1600 DPI</span>
+        <span class="dpi-scale-tag" id="dpiScaleBadge">100% (1.00x)</span>
+      </div>
+    </div>
+    <div class="dpi-controls-grid">
+      <div class="dpi-field">
+        <label for="dpiBaseInput">Hardware Base DPI (เมาส์จริง):</label>
+        <input type="number" id="dpiBaseInput" min="100" max="32000" step="50" value="1600" onchange="onDpiBaseChange()">
+      </div>
+      <div class="dpi-slider-wrap">
+        <label for="dpiScaleSlider">ความไว (Scale 10% – 500%):</label>
+        <div class="dpi-slider-row">
+          <input type="range" id="dpiScaleSlider" min="10" max="300" step="5" value="100" oninput="onDpiSliderInput(this.value)">
+          <input type="number" id="dpiScaleInput" min="10" max="500" step="1" value="100" onchange="onDpiNumberChange(this.value)">
+          <span>%</span>
+        </div>
+      </div>
+      <div class="dpi-actions">
+        <button onclick="applyDpiConfig(false)" title="ทดลองเปลี่ยนความไวทันทีโดยยังไม่เขียนลง Flash">⚡ ทดสอบสด</button>
+        <button class="btn-primary" onclick="applyDpiConfig(true)">💾 บันทึก DPI ลงบอร์ด</button>
+      </div>
+    </div>
+    <div class="dpi-stages-bar">
+      <span class="dpi-stages-lbl">DPI Stages (คลิกเพื่อเลือก / ใช้คู่คำสั่ง <code>dpi_next</code>, <code>dpi_prev</code>):</span>
+      <div class="dpi-stage-list" id="dpiStageButtons"></div>
+      <button class="dpi-edit-btn" onclick="editDpiStagesPrompt()" title="กำหนดค่า % ของทั้ง 5 ระดับเอง">⚙️ แก้ไข 5 ระดับ</button>
     </div>
   </div>
 
@@ -175,6 +214,8 @@
         <select id="pairKeySelect" title="ปุ่มคู่ตรงข้ามสำหรับเทมเพลต"></select>
         <button onclick="applyTemplate('turbo')">รัวปุ่ม/คลิกรัว (Turbo)</button>
         <button onclick="applyTemplate('recoil')">ดึงเมาส์ลดแรงดีด (Anti-Recoil)</button>
+        <button onclick="applyTemplate('sniper')">🎯 ซูมลด DPI (Sniper Hold)</button>
+        <button onclick="applyTemplate('dpi_cycle')">🔄 สลับระดับ DPI (Stage Cycle)</button>
         <button onclick="applyTemplate('counter')">ตัวแปร + while + print</button>
         <button onclick="applyTemplate('combo')">คีย์ลัด (Ctrl+C)</button>
       </div>
@@ -184,6 +225,8 @@
         <button onclick="insertSelectedKeyName()">＋ แทรกชื่อปุ่ม</button>
         <button onclick="insertSnippet('mouse_move 0 4')">＋ mouse_move</button>
         <button onclick="insertSnippet('mouse_wheel -1')">＋ mouse_wheel</button>
+        <button onclick="insertSnippet('mouse_dpi 50')">＋ mouse_dpi 50</button>
+        <button onclick="insertSnippet('dpi_next')">＋ dpi_next</button>
         <button onclick="insertSnippet('print \"val:\" i')">＋ print "val:" i</button>
       </div>
 
@@ -203,7 +246,7 @@
         อีเวนต์ <code>on_press:</code>, <code>on_release:</code> |
         ลูป &amp; เงื่อนไข <code>while is_phys_down(A):</code>, <code>if i &gt; 10:</code>, <code>elif</code>, <code>else:</code>, <code>break</code>, <code>continue</code> (รองรับ <code>not</code>, <code>== != &lt; &lt;= &gt; &gt;=</code>) |
         คำสั่ง <code>press KEY</code>, <code>release KEY</code>, <code>delay MS</code>, <code>print i</code>, <code>print "msg" i</code> |
-        เมาส์ <code>mouse_move DX DY</code>, <code>mouse_wheel DELTA</code> (<code>M_Left</code>, <code>M_Right</code>, <code>M_Middle</code>, <code>M_Back</code>, <code>M_Forward</code>, <code>WheelUp</code>, <code>WheelDown</code>)
+        เมาส์ <code>mouse_move DX DY</code>, <code>mouse_wheel DELTA</code>, <code>mouse_dpi PCT</code> (<code>10..500</code> หรือตัวแปร), <code>dpi_next</code>, <code>dpi_prev</code> (<code>M_Left</code>..<code>WheelDown</code>)
       </div>
     </div>
     <div class="modal-ftr">

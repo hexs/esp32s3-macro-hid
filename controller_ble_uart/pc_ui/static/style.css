@@ -447,3 +447,47 @@ tr:hover td{background:rgba(255,255,255,0.02);}
 .serial-left{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
 .serial-hint{color:var(--muted);font-size:0.8rem;}
 .serial-hint code{color:#80deea;background:#12151c;padding:2px 6px;border-radius:4px;}
+/* Mouse DPI & Sensitivity Controller Panel */
+.pill.dpi-pill{border-color:#008fa3;color:#80deea;background:rgba(0,229,255,0.08);}
+.dpi-panel{
+  margin-top:14px;background:var(--panel);border:1px solid #2b4c5e;border-radius:12px;
+  padding:14px 18px;box-shadow:0 8px 24px rgba(0,0,0,0.3);display:flex;flex-direction:column;gap:12px;
+}
+.dpi-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;}
+.dpi-hdr h3{margin:0;font-size:1rem;color:var(--accent);}
+.dpi-hdr small{color:var(--muted);font-size:0.79rem;}
+.dpi-readout-box{
+  display:flex;align-items:center;gap:8px;background:#11151d;border:1px solid #2d495c;
+  padding:6px 12px;border-radius:10px;
+}
+.dpi-eff-val{font-size:1.08rem;font-weight:800;color:#00e676;font-family:Consolas,monospace;}
+.dpi-scale-tag{font-size:0.8rem;color:#80deea;font-family:Consolas,monospace;}
+.dpi-controls-grid{
+  display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:14px;
+}
+.dpi-field{display:flex;flex-direction:column;gap:5px;font-size:0.8rem;color:var(--muted);}
+.dpi-field input[type="number"],.dpi-slider-row input[type="number"]{
+  font-family:Consolas,monospace;font-size:0.88rem;font-weight:700;padding:7px 10px;
+  border-radius:8px;border:1px solid var(--border);background:#12151c;color:var(--text);width:110px;
+}
+.dpi-slider-wrap{flex:1;min-width:260px;display:flex;flex-direction:column;gap:5px;font-size:0.8rem;color:var(--muted);}
+.dpi-slider-row{display:flex;align-items:center;gap:10px;}
+.dpi-slider-row input[type="range"]{flex:1;accent-color:var(--accent);cursor:pointer;}
+.dpi-slider-row input[type="number"]{width:78px;}
+.dpi-actions{display:flex;gap:8px;flex-wrap:wrap;}
+.dpi-stages-bar{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;
+  padding-top:10px;border-top:1px solid var(--border);font-size:0.82rem;
+}
+.dpi-stages-lbl{color:var(--muted);}
+.dpi-stages-lbl code{color:#80deea;background:#12151c;padding:1px 5px;border-radius:4px;}
+.dpi-stage-list{display:flex;flex-wrap:wrap;gap:6px;}
+.dpi-stage-btn{
+  padding:5px 11px;font-size:0.79rem;font-family:Consolas,monospace;border-radius:999px;
+  background:#161b24;border:1px solid #323c4e;color:#c9d1d9;
+}
+.dpi-stage-btn.active{
+  background:rgba(0,229,255,0.18);border-color:var(--accent);color:#fff;
+  box-shadow:0 0 10px rgba(0,229,255,0.28);
+}
+.dpi-edit-btn{padding:5px 10px;font-size:0.78rem;}
