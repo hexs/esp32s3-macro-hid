@@ -65,25 +65,12 @@ button:disabled{opacity:0.45;cursor:not-allowed;border-color:var(--border);color
 .btn-primary:hover{background:#33ebff;color:#0b0e14;}
 .btn-danger{background:rgba(255,82,82,0.15);color:#ff8a80;border-color:rgba(255,82,82,0.4);}
 .btn-danger:hover{background:#ff5252;color:#fff;border-color:#ff5252;}
-.btn-tester.active{background:rgba(0,230,118,0.18);border-color:var(--ok);color:#69f0ae;}
 
 .banner{
   display:none;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:0.86rem;
 }
 .banner.ok{display:block;background:rgba(0,230,118,0.12);border:1px solid var(--ok);color:#69f0ae;}
 .banner.err{display:block;background:rgba(255,82,82,0.14);border:1px solid var(--err);color:#ff8a80;}
-
-/* Live Tester Panel */
-.tester-bar{
-  display:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;
-  background:rgba(0,230,118,0.08);border:1px solid rgba(0,230,118,0.4);border-radius:10px;
-  padding:10px 16px;margin-bottom:14px;font-size:0.86rem;
-}
-.tester-bar.open{display:flex;}
-.tester-readout code{
-  background:#121820;color:#69f0ae;padding:2px 7px;border-radius:5px;
-  font-family:Consolas,monospace;font-weight:700;
-}
 
 /* Full-Size 104-Key ANSI Keyboard Case */
 .kb-scroll{overflow-x:auto;padding-bottom:6px;}
@@ -276,16 +263,6 @@ tr:hover td{background:rgba(255,255,255,0.02);}
   overflow-x:visible;
   padding-bottom:0;
   flex:0 0 auto;
-}
-.mouse-test-pad{
-  padding:8px 14px;
-  border-radius:8px;
-  border:1px dashed #00e676;
-  background:rgba(0,230,118,0.12);
-  color:#b9f6ca;
-  font-weight:600;
-  cursor:crosshair;
-  user-select:none;
 }
 .mouse-case{
   flex:0 0 236px;

@@ -1237,27 +1237,47 @@ static const unsigned char hid_report_map[] = {
     0xC0               // End Collection
 };
 
+// Direct GATTS Handles — ข้ามบั๊ก esp_hidd_dev_input_set ที่แอบส่ง Indication (need_confirm=true) จนค้าง 30s!
+static volatile esp_gatt_if_t s_hid_gatts_if = ESP_GATT_IF_NONE;
+static volatile uint16_t s_hid_conn_id = 0;
+static volatile uint16_t s_kbd_val_handle = 0;
+static volatile uint16_t s_kbd_cccd_handle = 0;
+static volatile uint16_t s_mouse_val_handle = 0;
+static volatile uint16_t s_mouse_cccd_handle = 0;
+static volatile bool s_kbd_notify_en = true;
+static volatile bool s_mouse_notify_en = true;
+
 static void send_keyboard_report(uint8_t modifiers, const uint8_t *keys) {
-    if (!s_ble_connected || !s_ble_hid_dev) {
-        return;
-    }
+    if (!s_ble_connected || !s_ll_link_active) return;
     uint8_t report[8] = {0};
     report[0] = modifiers;
     report[1] = 0x00;
     memcpy(&report[2], keys, 6);
-    esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_KEYBOARD, report, sizeof(report));
+    if (s_hid_gatts_if != ESP_GATT_IF_NONE && s_kbd_val_handle != 0) {
+        if (!s_kbd_notify_en) return;
+        esp_ble_gatts_send_indicate(s_hid_gatts_if, s_hid_conn_id, s_kbd_val_handle,
+                                    sizeof(report), report, false);
+        return;
+    }
+    if (s_ble_hid_dev) {
+        esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_KEYBOARD, report, sizeof(report));
+    }
 }
 
 static esp_err_t send_mouse_report_ble(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
-    if (!s_ble_connected || !s_ble_hid_dev) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    if (!s_ble_connected || !s_ll_link_active) return ESP_ERR_INVALID_STATE;
     uint8_t report[4] = {
         (uint8_t)(buttons & 0x1F),
         (uint8_t)dx,
         (uint8_t)dy,
         (uint8_t)wheel
     };
+    if (s_hid_gatts_if != ESP_GATT_IF_NONE && s_mouse_val_handle != 0) {
+        if (!s_mouse_notify_en) return ESP_OK; // Windows พักการรับชั่วคราว -> ข้ามทันทีไม่ยิง Indication!
+        return esp_ble_gatts_send_indicate(s_hid_gatts_if, s_hid_conn_id, s_mouse_val_handle,
+                                           sizeof(report), report, false);
+    }
+    if (!s_ble_hid_dev) return ESP_ERR_INVALID_STATE;
     return esp_hidd_dev_input_set(s_ble_hid_dev, 0, REPORT_ID_MOUSE, report, sizeof(report));
 }
 
@@ -1959,47 +1979,157 @@ static esp_ble_adv_params_t s_ble_adv_params = {
 };
 
 static esp_timer_handle_t s_conn_param_timer = NULL;
+static esp_timer_handle_t s_auth_ready_timer = NULL;
+static esp_timer_handle_t s_adv_restart_timer = NULL;
+static volatile uint16_t s_conn_timeout_units = 400;
+static volatile bool s_adv_is_running = false;
+static uint8_t s_rapid_disc_streak = 0;
+static int64_t s_last_connect_us = 0;
+
+static void start_ble_advertising_safe(void) {
+    if (s_ll_link_active || s_adv_is_running || s_adv_config_done != 0) return;
+    s_adv_is_running = true;
+    esp_ble_gap_start_advertising(&s_ble_adv_params);
+}
+
+static void adv_restart_timer_cb(void *arg) {
+    (void)arg;
+    start_ble_advertising_safe();
+}
+
+static void auth_ready_timer_cb(void *arg) {
+    (void)arg;
+    if (s_ll_link_active && !s_ble_connected) {
+        s_ble_connected = true;
+        ESP_LOGI(TAG, ">>> BLE Link Ready (fallback after connect) <<<");
+    }
+}
 
 static void conn_param_timer_cb(void *arg) {
     (void)arg;
-    if (!s_ble_connected || s_conn_interval_units <= 6) {
-        return;
-    }
+    if (!s_ble_connected || !s_ll_link_active) return;
+    if (s_conn_interval_units <= 6 && s_conn_timeout_units >= 300) return;
     esp_ble_conn_update_params_t conn_params = {0};
     memcpy(conn_params.bda, s_peer_bd_addr, sizeof(esp_bd_addr_t));
     conn_params.min_int = 0x06; // 7.50 ms
     conn_params.max_int = (s_conn_param_retry < 2) ? 0x06 : 0x09;
     conn_params.latency = 0;
-    conn_params.timeout = 400; // 4s
+    conn_params.timeout = 400;  // 4.0s Supervision Timeout กันหลุด rsn 0x08
     s_conn_param_retry++;
 
-    ESP_LOGI(TAG, "Requesting Fast BLE Interval (try #%u: min=%.2fms, max=%.2fms)...",
+    ESP_LOGI(TAG, "Requesting Fast BLE Params (try #%u: min=%.2fms, max=%.2fms, timeout=4.0s)...",
              s_conn_param_retry, conn_params.min_int * 1.25f, conn_params.max_int * 1.25f);
     esp_ble_gap_update_conn_params(&conn_params);
+    if (s_conn_param_retry < 3) esp_timer_start_once(s_conn_param_timer, 2000000);
+}
 
-    if (s_conn_param_retry < 3) {
-        esp_timer_start_once(s_conn_param_timer, 2000000);
-    }
+static uint16_t s_pending_rpt_val_hdl = 0;
+static uint16_t s_pending_rpt_cccd_hdl = 0;
+
+static void apply_ble_security_params(void) {
+    // บังคับตั้งค่าหลัง esp_hidd_dev_init() เพื่อไม่ให้ esp_hid แอบเขียนทับ init_key จนขาด PENC!
+    esp_ble_auth_req_t auth_req = ESP_LE_AUTH_REQ_SC_BOND;
+    esp_ble_io_cap_t iocap = ESP_IO_CAP_NONE;
+    uint8_t oob_support = ESP_BLE_OOB_DISABLE;
+    uint8_t key_size = 16;
+    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_OOB_SUPPORT, &oob_support, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(uint8_t));
 }
 
 static void custom_gatts_event_handler(esp_gatts_cb_event_t event,
                                        esp_gatt_if_t gatts_if,
                                        esp_ble_gatts_cb_param_t *param) {
+    if (event == ESP_GATTS_CREAT_ATTR_TAB_EVT && param && param->add_attr_tab.status == ESP_GATT_OK) {
+        if (param->add_attr_tab.svc_uuid.len == ESP_UUID_LEN_16 &&
+            param->add_attr_tab.svc_uuid.uuid.uuid16 == ESP_GATT_UUID_HID_SVC) {
+            s_hid_gatts_if = gatts_if;
+            uint16_t n = param->add_attr_tab.num_handle;
+            const uint16_t *hdls = param->add_attr_tab.handles;
+            for (uint16_t i = 2; i < n; i++) {
+                uint16_t len = 0;
+                const uint8_t *val = NULL;
+                if (esp_ble_gatts_get_attr_value(hdls[i], &len, &val) == ESP_OK && len == 2 && val && val[1] == 0x01) {
+                    if (val[0] == REPORT_ID_KEYBOARD && s_kbd_val_handle == 0) {
+                        s_kbd_val_handle = hdls[i - 2];
+                        s_kbd_cccd_handle = hdls[i - 1];
+                    } else if (val[0] == REPORT_ID_MOUSE && s_mouse_val_handle == 0) {
+                        s_mouse_val_handle = hdls[i - 2];
+                        s_mouse_cccd_handle = hdls[i - 1];
+                    }
+                }
+            }
+            ESP_LOGI(TAG, "Direct GATTS HID Handles Ready (if=%d): KBD=%u(cccd=%u), MOUSE=%u(cccd=%u)",
+                     gatts_if, s_kbd_val_handle, s_kbd_cccd_handle, s_mouse_val_handle, s_mouse_cccd_handle);
+        }
+    } else if (event == ESP_GATTS_ADD_CHAR_EVT && param && param->add_char.status == ESP_GATT_OK) {
+        if (param->add_char.char_uuid.len == ESP_UUID_LEN_16 &&
+            param->add_char.char_uuid.uuid.uuid16 == ESP_GATT_UUID_HID_REPORT) {
+            s_hid_gatts_if = gatts_if;
+            s_pending_rpt_val_hdl = param->add_char.attr_handle;
+            s_pending_rpt_cccd_hdl = 0;
+        }
+    } else if (event == ESP_GATTS_ADD_CHAR_DESCR_EVT && param && param->add_char_descr.status == ESP_GATT_OK) {
+        if (s_pending_rpt_val_hdl != 0 && param->add_char_descr.descr_uuid.len == ESP_UUID_LEN_16) {
+            uint16_t duuid = param->add_char_descr.descr_uuid.uuid.uuid16;
+            if (duuid == ESP_GATT_UUID_CHAR_CLIENT_CONFIG) {
+                s_pending_rpt_cccd_hdl = param->add_char_descr.attr_handle;
+            } else if (duuid == ESP_GATT_UUID_RPT_REF_DESCR) {
+                uint16_t len = 0;
+                const uint8_t *val = NULL;
+                if (esp_ble_gatts_get_attr_value(param->add_char_descr.attr_handle, &len, &val) == ESP_OK &&
+                    len == 2 && val && val[1] == 0x01) {
+                    if (val[0] == REPORT_ID_KEYBOARD) {
+                        s_kbd_val_handle = s_pending_rpt_val_hdl;
+                        s_kbd_cccd_handle = s_pending_rpt_cccd_hdl;
+                    } else if (val[0] == REPORT_ID_MOUSE) {
+                        s_mouse_val_handle = s_pending_rpt_val_hdl;
+                        s_mouse_cccd_handle = s_pending_rpt_cccd_hdl;
+                    }
+                }
+                s_pending_rpt_val_hdl = 0;
+            }
+        }
+    } else if (event == ESP_GATTS_WRITE_EVT && param && param->write.len >= 1) {
+        if (s_mouse_cccd_handle != 0 && param->write.handle == s_mouse_cccd_handle) {
+            s_mouse_notify_en = (param->write.value[0] & 0x01U) != 0;
+            ESP_LOGI(TAG, "Mouse CCCD Updated: notify=%d", s_mouse_notify_en);
+        } else if (s_kbd_cccd_handle != 0 && param->write.handle == s_kbd_cccd_handle) {
+            s_kbd_notify_en = (param->write.value[0] & 0x01U) != 0;
+            ESP_LOGI(TAG, "Keyboard CCCD Updated: notify=%d", s_kbd_notify_en);
+        }
+    }
+
     if (event == ESP_GATTS_CONNECT_EVT && param) {
+        if (gatts_if == s_hid_gatts_if || s_hid_gatts_if == ESP_GATT_IF_NONE) {
+            s_hid_conn_id = param->connect.conn_id;
+        }
         if (!s_ll_link_active) {
             s_ll_link_active = true;
+            s_kbd_notify_en = true;
+            s_mouse_notify_en = true;
+            s_adv_is_running = false;
+            s_last_connect_us = esp_timer_get_time();
+            if (s_adv_restart_timer) esp_timer_stop(s_adv_restart_timer);
             memcpy(s_peer_bd_addr, param->connect.remote_bda, sizeof(esp_bd_addr_t));
             s_ble_congested = false;
             s_conn_param_retry = 0;
+            s_conn_timeout_units = param->connect.conn_params.timeout;
             if (param->connect.conn_params.interval >= 6) {
                 s_conn_interval_units = param->connect.conn_params.interval;
                 s_conn_interval_us = (uint32_t)s_conn_interval_units * 1250U;
-                ESP_LOGI(TAG, "Initial BLE Interval: %.2f ms (%.1f Hz)",
-                         s_conn_interval_units * 1.25f, 1000000.0f / (float)s_conn_interval_us);
+                ESP_LOGI(TAG, "Initial BLE Interval: %.2f ms (%.1f Hz, timeout=%.2f s)",
+                         s_conn_interval_units * 1.25f, 1000000.0f / (float)s_conn_interval_us,
+                         s_conn_timeout_units * 0.01f);
             }
-            if (s_conn_param_timer && s_conn_interval_units > 6) {
-                esp_timer_stop(s_conn_param_timer);
-                esp_timer_start_once(s_conn_param_timer, 1200000);
+            if (s_auth_ready_timer) {
+                esp_timer_stop(s_auth_ready_timer);
+                esp_timer_start_once(s_auth_ready_timer, 600000);
             }
         }
     } else if (event == ESP_GATTS_CONGEST_EVT && param) {
@@ -2007,10 +2137,31 @@ static void custom_gatts_event_handler(esp_gatts_cb_event_t event,
         if (!s_ble_congested && s_ble_mouse_tx_task_handle) {
             xTaskNotifyGive(s_ble_mouse_tx_task_handle);
         }
-    } else if (event == ESP_GATTS_DISCONNECT_EVT) {
-        s_ll_link_active = false;
-        s_ble_congested = false;
-        stop_pace_timer();
+    } else if (event == ESP_GATTS_DISCONNECT_EVT && param) {
+        if (s_ll_link_active) {
+            s_ll_link_active = false;
+            s_ble_connected = false;
+            s_ble_congested = false;
+            if (s_conn_param_timer) esp_timer_stop(s_conn_param_timer);
+            if (s_auth_ready_timer) esp_timer_stop(s_auth_ready_timer);
+            stop_pace_timer();
+            portENTER_CRITICAL(&s_state_mux);
+            s_acc_dx = 0; s_acc_dy = 0; s_acc_wheel = 0;
+            s_dpi_rem_x = 0; s_dpi_rem_y = 0;
+            portEXIT_CRITICAL(&s_state_mux);
+            int64_t up_ms = (esp_timer_get_time() - s_last_connect_us) / 1000LL;
+            s_rapid_disc_streak = (up_ms < 800) ? (uint8_t)((s_rapid_disc_streak < 10) ? s_rapid_disc_streak + 1 : 10) : 0;
+            uint64_t backoff_us = (s_rapid_disc_streak >= 3) ? 1200000ULL : 60000ULL;
+            ESP_LOGW(TAG, "BLE Disconnected (reason=0x%02x, up=%lldms) -> Restarting ADV in %llums%s",
+                     param->disconnect.reason, (long long)up_ms, (unsigned long long)(backoff_us / 1000ULL),
+                     (s_rapid_disc_streak >= 3) ? " [Key mismatch? Remove Device on Windows & Re-pair]" : "");
+            if (s_adv_restart_timer) {
+                esp_timer_stop(s_adv_restart_timer);
+                esp_timer_start_once(s_adv_restart_timer, backoff_us);
+            } else {
+                start_ble_advertising_safe();
+            }
+        }
     }
 
     esp_hidd_gatts_event_handler(event, gatts_if, param);
@@ -2020,29 +2171,30 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
     switch (event) {
     case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
         s_adv_config_done &= (uint8_t)(~ADV_CONFIG_FLAG);
-        if (s_adv_config_done == 0) {
-            esp_ble_gap_start_advertising(&s_ble_adv_params);
-        }
+        if (s_adv_config_done == 0) start_ble_advertising_safe();
         break;
     case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
         s_adv_config_done &= (uint8_t)(~SCAN_RSP_CONFIG_FLAG);
-        if (s_adv_config_done == 0) {
-            esp_ble_gap_start_advertising(&s_ble_adv_params);
-        }
+        if (s_adv_config_done == 0) start_ble_advertising_safe();
         break;
     case ESP_GAP_BLE_SEC_REQ_EVT:
         esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
         break;
     case ESP_GAP_BLE_AUTH_CMPL_EVT:
+        if (s_auth_ready_timer) esp_timer_stop(s_auth_ready_timer);
         if (param->ble_security.auth_cmpl.success) {
             memcpy(s_peer_bd_addr, param->ble_security.auth_cmpl.bd_addr, sizeof(esp_bd_addr_t));
             s_ble_connected = true;
-            ESP_LOGI(TAG, ">>> BLE Pairing & Auth Success! <<<");
-            if (s_conn_param_timer && s_conn_interval_units > 6) {
+            s_rapid_disc_streak = 0;
+            ESP_LOGI(TAG, ">>> BLE Encrypted & Bonded Ready! (key_present=%d, auth_mode=0x%x) <<<",
+                     param->ble_security.auth_cmpl.key_present,
+                     param->ble_security.auth_cmpl.auth_mode);
+            if (s_conn_param_timer && (s_conn_interval_units > 6 || s_conn_timeout_units < 300)) {
                 esp_timer_stop(s_conn_param_timer);
                 esp_timer_start_once(s_conn_param_timer, 1200000);
             }
         } else {
+            s_ble_connected = false;
             ESP_LOGW(TAG, "BLE Auth Failed (reason=0x%x) - กรุณากด Remove Device บน Windows แล้วจับคู่ใหม่",
                      param->ble_security.auth_cmpl.fail_reason);
         }
@@ -2052,13 +2204,14 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
             param->update_conn_params.conn_int >= 6) {
             s_conn_interval_units = param->update_conn_params.conn_int;
             s_conn_interval_us = (uint32_t)s_conn_interval_units * 1250U;
+            s_conn_timeout_units = param->update_conn_params.timeout;
         }
-        ESP_LOGI(TAG, ">>> BLE Connection Interval ปัจจุบัน: %.2f ms (%.1f Hz, status=%d, latency=%d) <<<",
+        ESP_LOGI(TAG, ">>> BLE Connection Interval ปัจจุบัน: %.2f ms (%.1f Hz, timeout=%.2f s, status=%d) <<<",
                  s_conn_interval_units * 1.25f,
                  1000000.0f / (float)s_conn_interval_us,
-                 param->update_conn_params.status,
-                 param->update_conn_params.latency);
-        if (s_conn_interval_units <= 6 && s_conn_param_timer) {
+                 s_conn_timeout_units * 0.01f,
+                 param->update_conn_params.status);
+        if (s_conn_interval_units <= 6 && s_conn_timeout_units >= 300 && s_conn_param_timer) {
             esp_timer_stop(s_conn_param_timer);
         }
         break;
@@ -2074,30 +2227,17 @@ static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, i
     esp_hidd_event_t event = (esp_hidd_event_t)id;
     switch (event) {
     case ESP_HIDD_START_EVENT:
-        ESP_LOGI(TAG, "BLE HID Started, Advertising as '%s'...", s_ble_hid_config.device_name);
+        apply_ble_security_params();
+        ESP_LOGI(TAG, "BLE HID Started (SC_BOND + PENC/LENC locked), Advertising as '%s'...", s_ble_hid_config.device_name);
+        s_adv_is_running = false;
         s_adv_config_done = ADV_CONFIG_FLAG | SCAN_RSP_CONFIG_FLAG;
         esp_ble_gap_config_adv_data(&s_ble_adv_data);
         esp_ble_gap_config_adv_data(&s_ble_scan_rsp_data);
         break;
     case ESP_HIDD_CONNECT_EVENT:
-        s_ble_connected = true;
-        ESP_LOGI(TAG, ">>> Bluetooth Connected to PC! เมาส์ในคอมพร้อมขยับแล้ว <<<");
+        ESP_LOGI(TAG, ">>> GATT HID Connected (waiting ~3ms for LTK encryption)... <<<");
         break;
     case ESP_HIDD_DISCONNECT_EVENT:
-        s_ble_connected = false;
-        s_ll_link_active = false;
-        s_ble_congested = false;
-        if (s_conn_param_timer) esp_timer_stop(s_conn_param_timer);
-        stop_pace_timer();
-        portENTER_CRITICAL(&s_state_mux);
-        s_acc_dx = 0;
-        s_acc_dy = 0;
-        s_acc_wheel = 0;
-        s_dpi_rem_x = 0;
-        s_dpi_rem_y = 0;
-        portEXIT_CRITICAL(&s_state_mux);
-        ESP_LOGW(TAG, "Bluetooth Disconnected! Restarting Advertising...");
-        esp_ble_gap_start_advertising(&s_ble_adv_params);
         break;
     default:
         break;
@@ -2123,6 +2263,18 @@ static void init_ble_hid(void) {
     };
     ESP_ERROR_CHECK(esp_timer_create(&retry_timer_args, &s_tx_retry_timer));
 
+    const esp_timer_create_args_t auth_timer_args = {
+        .callback = &auth_ready_timer_cb,
+        .name = "ble_auth_rdy"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&auth_timer_args, &s_auth_ready_timer));
+
+    const esp_timer_create_args_t adv_timer_args = {
+        .callback = &adv_restart_timer_cb,
+        .name = "ble_adv_rst"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&adv_timer_args, &s_adv_restart_timer));
+
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
@@ -2138,19 +2290,9 @@ static void init_ble_hid(void) {
     ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_event_handler));
     ESP_ERROR_CHECK(esp_ble_gap_set_device_name(s_ble_hid_config.device_name));
 
-    esp_ble_auth_req_t auth_req = ESP_LE_AUTH_REQ_SC_MITM_BOND;
-    esp_ble_io_cap_t iocap = ESP_IO_CAP_NONE;
-    uint8_t key_size = 16;
-    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap, sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(uint8_t));
-
     ESP_ERROR_CHECK(esp_ble_gatts_register_callback(custom_gatts_event_handler));
     ESP_ERROR_CHECK(esp_hidd_dev_init(&s_ble_hid_config, ESP_HID_TRANSPORT_BLE, ble_hidd_event_callback, &s_ble_hid_dev));
+    apply_ble_security_params();
 }
 
 // =========================================================================
@@ -2973,7 +3115,7 @@ static void init_uart_protocol(void) {
     uart_set_rx_full_threshold(UART_PROTO_PORT, 64);
     uart_set_rx_timeout(UART_PROTO_PORT, 2);
 
-    xTaskCreatePinnedToCore(uart_rx_task, "uart_rx_fast", 4096, NULL, 18, NULL, 0);
+    xTaskCreatePinnedToCore(uart_rx_task, "uart_rx_fast", 4096, NULL, 17, NULL, 0);
     xTaskCreatePinnedToCore(uart_cmd_worker_task, "uart_cmd", 6144, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(uart_print_task, "uart_print", 3072, NULL, 4, NULL, 0);
     ESP_LOGI(TAG, "UART0 921600 Ready: Binary Fast-Path (0xAA 0x55) + @CMD/@RSP/@PRINT");
@@ -3317,7 +3459,8 @@ void app_main(void) {
 
     // 2. เริ่มต้น BLE HID (Official esp_hidd) และ Task ส่งเมาส์ความหน่วงต่ำบน Core 0
     init_ble_hid();
-    xTaskCreatePinnedToCore(ble_mouse_tx_task, "ble_mouse_tx", 4096, NULL, 22, &s_ble_mouse_tx_task_handle, 0);
+    // ตั้ง Priority 18 ให้ต่ำกว่า HCI(21)/BTU(20)/BTC(19) บน Core 0 เพื่อไม่ให้แย่งคิว Bluedroid จนหลุด rsn 0x08
+    xTaskCreatePinnedToCore(ble_mouse_tx_task, "ble_mouse_tx", 4096, NULL, 18, &s_ble_mouse_tx_task_handle, 0);
 
     // 3. สร้าง Task ดูแลระบบ USB Host บน Core 1 (แยกขาดจาก Wi-Fi/BLE บน Core 0)
     BaseType_t task_created = xTaskCreatePinnedToCore(
