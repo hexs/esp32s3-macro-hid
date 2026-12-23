@@ -2,11 +2,17 @@
 ESP32-S3 Binary Fast-Path HID SDK (921600 bps, Zero-ACK Fire-and-Forget)
 Frame Format: [0xAA][0x55][LEN][PAYLOAD...][XOR_CHK]  where XOR_CHK = LEN ^ payload[0] ^ ...
 """
+from datetime import datetime
+import json
+import queue
+import re
 import struct
+import threading
 import time
 import urllib.request
-import json
 import serial
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 BAUDRATE = 921600
 
@@ -118,26 +124,168 @@ class BatchBuilder:
 class FastHIDClient:
     """Direct COM Port Client (<0.2ms latency) or Shared Flask HTTP Mode"""
 
-    def __init__(self, port: str = None, baudrate: int = BAUDRATE, flask_url: str = None):
+    def __init__(
+        self,
+        port: str = None,
+        baudrate: int = BAUDRATE,
+        flask_url: str = None,
+        print_rx: bool = False,
+        rx_prefix: str = None,
+        strip_ansi: bool = True,
+        reset_on_open: bool = False,
+        on_rx=None,
+    ):
         self.ser = None
         self.flask_url = flask_url.rstrip("/") if flask_url else None
+        self.print_rx = bool(print_rx)
+        self.rx_prefix = rx_prefix
+        self.strip_ansi = bool(strip_ansi)
+        self.on_rx = on_rx
+        self._write_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
+        self._rsp_queue = queue.Queue()
+        self._stop_evt = threading.Event()
+        self._rx_thread = None
+        self._flask_last_seq = 0
+
         if port:
             ser = serial.Serial()
             ser.port = port
             ser.baudrate = baudrate
+            ser.timeout = 0.03
             ser.write_timeout = 0.5
             ser.dtr = False
             ser.rts = False
             ser.open()
             self.ser = ser
 
+        if self.print_rx or self.on_rx is not None:
+            self._ensure_rx_thread()
+        if reset_on_open and self.ser:
+            self.reset_board()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def _ensure_rx_thread(self):
+        if self._rx_thread and self._rx_thread.is_alive():
+            return
+        self._stop_evt.clear()
+        target = self._serial_rx_loop if self.ser else (self._flask_rx_loop if self.flask_url else None)
+        if target:
+            self._rx_thread = threading.Thread(target=target, name="FastHID_RX", daemon=True)
+            self._rx_thread.start()
+
+    def set_debug_rx(self, enabled: bool = True, rx_prefix: str = None):
+        """Enable or disable live ESP32 RX printing at runtime."""
+        if rx_prefix is not None:
+            self.rx_prefix = rx_prefix
+        self.print_rx = bool(enabled)
+        if self.print_rx:
+            self._ensure_rx_thread()
+
+    def _format_prefix(self) -> str:
+        if self.rx_prefix is not None:
+            return self.rx_prefix
+        now = datetime.now()
+        return f"{now:%H:%M:%S}.{now.microsecond // 1000:03d} -> "
+
+    def _emit_rx_line(self, line: str):
+        out = _ANSI_RE.sub("", line) if self.strip_ansi else line
+        if self.print_rx:
+            print(f"{self._format_prefix()}{out}", flush=True)
+        if self.on_rx is not None:
+            try:
+                self.on_rx(out)
+            except Exception:
+                pass
+
+    def reset_board(self):
+        """Pulse RTS on UART0 to reboot ESP32-S3 and stream full boot logs."""
+        if not self.ser or not self.ser.is_open:
+            return
+        self._ensure_rx_thread()
+        with self._write_lock:
+            self.ser.dtr = False
+            self.ser.rts = True
+            time.sleep(0.08)
+            self.ser.rts = False
+
+    def _serial_rx_loop(self):
+        buf = bytearray()
+        last_rx_t = 0.0
+        while not self._stop_evt.is_set():
+            ser = self.ser
+            if not ser or not ser.is_open:
+                break
+            try:
+                waiting = ser.in_waiting
+                chunk = ser.read(waiting if waiting > 0 else 1)
+            except Exception:
+                break
+            if chunk:
+                buf.extend(chunk)
+                last_rx_t = time.monotonic()
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    raw_line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                    clean = _ANSI_RE.sub("", line).strip()
+                    if clean.startswith("@RSP:"):
+                        try:
+                            self._rsp_queue.put_nowait(json.loads(clean[5:]))
+                        except Exception:
+                            pass
+                    self._emit_rx_line(line)
+            elif buf and (time.monotonic() - last_rx_t) >= 0.08:
+                line = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
+                buf.clear()
+                if line:
+                    self._emit_rx_line(line)
+
+    def _flask_rx_loop(self):
+        while not self._stop_evt.is_set():
+            if not self.print_rx and self.on_rx is None:
+                time.sleep(0.2)
+                continue
+            try:
+                url = f"{self.flask_url}/api/logs?since={self._flask_last_seq}"
+                raw = urllib.request.urlopen(url, timeout=1.5).read()
+                data = json.loads(raw.decode("utf-8"))
+                if isinstance(data.get("last_seq"), int) and data["last_seq"] < self._flask_last_seq:
+                    self._flask_last_seq = 0
+                for it in data.get("logs") or []:
+                    seq = int(it.get("seq", 0))
+                    if seq > self._flask_last_seq:
+                        self._flask_last_seq = seq
+                    self._emit_rx_line(f"@PRINT:{json.dumps(it, ensure_ascii=False)}")
+            except Exception:
+                pass
+            self._stop_evt.wait(0.25)
+
     def close(self):
+        self._stop_evt.set()
+        t = self._rx_thread
+        self._rx_thread = None
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=0.3)
         if self.ser and self.ser.is_open:
-            self.ser.close()
+            try:
+                self.ser.close()
+            except Exception:
+                pass
 
     def send_frame(self, frame: bytes):
         if self.ser:
-            self.ser.write(frame)
+            with self._write_lock:
+                self.ser.write(frame)
         elif self.flask_url:
             req = urllib.request.Request(
                 f"{self.flask_url}/api/fast",
@@ -148,6 +296,35 @@ class FastHIDClient:
             urllib.request.urlopen(req, timeout=1.0).read()
         else:
             raise RuntimeError("No serial port or flask_url configured")
+
+    def send_cmd(self, cmd: str, timeout: float = 2.5) -> dict:
+        """Send a text @CMD:<cmd> (e.g. STATUS, GET_DPI) and return parsed @RSP JSON."""
+        if self.ser:
+            self._ensure_rx_thread()
+            with self._cmd_lock:
+                while not self._rsp_queue.empty():
+                    try:
+                        self._rsp_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                payload = f"@CMD:{cmd.strip()}\n".encode("utf-8")
+                with self._write_lock:
+                    self.ser.write(payload)
+                    self.ser.flush()
+                try:
+                    return self._rsp_queue.get(timeout=timeout)
+                except queue.Empty as exc:
+                    raise TimeoutError(f"Timeout waiting for @RSP of {cmd!r}") from exc
+        elif self.flask_url:
+            verb = cmd.strip().upper()
+            if verb == "STATUS":
+                raw = urllib.request.urlopen(f"{self.flask_url}/api/status", timeout=timeout).read()
+                return json.loads(raw.decode("utf-8"))
+            if verb == "GET_DPI":
+                raw = urllib.request.urlopen(f"{self.flask_url}/api/dpi", timeout=timeout).read()
+                return json.loads(raw.decode("utf-8"))
+            raise NotImplementedError(f"send_cmd({cmd!r}) in Flask mode supports STATUS / GET_DPI")
+        raise RuntimeError("No serial port or flask_url configured")
 
     def batch(self) -> BatchBuilder:
         return BatchBuilder(self.send_frame)

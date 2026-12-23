@@ -36,7 +36,7 @@ SKIP_DIRS = {
     '__pycache__', '.venv', 'venv', 'env', '.git', '.idea', '.vscode',
     'build', 'managed_components', 'node_modules', 'dist', '.pytest_cache',
     'controller_ble',
-    # 'controller_ble_mouse_test',
+    'controller_ble_mouse_test',
     'controller_ble_web',
     # 'controller_ble_uart',
     'controller_uart_device',

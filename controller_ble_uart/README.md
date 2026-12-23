@@ -246,18 +246,24 @@ ser.close()
 
 ### 5.4 การสั่งงานผ่านไลบรารี `FastHIDClient` (`fast_hid.py`)
 ```python
+import time
 from hexss.serial import get_comport
 from controller_ble_uart.pc_ui.fast_hid import FastHIDClient
 
-# โหมดต่อตรงเข้าพอร์ต COM (หรือใช้ flask_url="http://127.0.0.1:5000" เพื่อแชร์พอร์ตร่วมกับหน้าเว็บ)
-hid = FastHIDClient(port=get_comport("USB Serial Port"))
+# เปิด print_rx=True เพื่อดูข้อความ ESP_LOG, @PRINT: และ @RSP: จากบอร์ดแบบสดๆ ตอนดีบัก (ค่าเริ่มต้น False)
+with FastHIDClient(port=get_comport("USB Serial Port"), print_rx=True) as hid:
+    print("Board Status:", hid.send_cmd("STATUS"))
 
-hid.move(250, -80)
-hid.click("M_LEFT", hold_sec=0.012)
-hid.batch().move(30, 10).press("LSHIFT").press("A").release("A").release("LSHIFT").send()
+    hid.move(250, -80)
+    time.sleep(0.05)
+    hid.click("M_LEFT", hold_sec=0.020)
+    time.sleep(0.10)
 
-hid.release_all()
-hid.close()
+    # กด LSHIFT + A พร้อมกันในเฟรมเดียว แล้วหน่วงสั้นๆ ก่อนปล่อย
+    hid.batch().press("LSHIFT").press("A").send()
+    time.sleep(0.020)
+    hid.batch().release("A").release("LSHIFT").send()
+    time.sleep(0.05)
 ```
 
 ---
