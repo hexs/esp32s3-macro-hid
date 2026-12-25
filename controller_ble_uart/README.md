@@ -259,6 +259,12 @@ with FastHIDClient(port=get_comport("USB Serial Port"), print_rx=True) as hid:
     hid.click("M_LEFT", hold_sec=0.020)
     time.sleep(0.10)
 
+    # เลื่อนเมาส์เสมือนมนุษย์จริง (Fitts's Law + Minimum-Jerk + เส้นโค้งข้อมือ + Micro-tremor)
+    hid.move_human(320, -140)                         # เลื่อนสัมพัทธ์ (dx, dy) แบบธรรมชาติ
+    hid.move_human_to(960, 540, tolerance_px=3)       # วิ่งเข้าหาพิกัดจอ Windows (x, y) เป้าหมาย
+    hid.random_roam(radius_px=150, moves=3)           # ขยับเมาส์สุ่มรอบๆ แบบคนจับเมาส์พักมือ
+    hid.click_human("M_LEFT")                         # คลิกด้วยระยะเวลากดค้างสุ่มแบบนิ้วคนจริง
+
     # กด LSHIFT + A พร้อมกันในเฟรมเดียว แล้วหน่วงสั้นๆ ก่อนปล่อย
     hid.batch().press("LSHIFT").press("A").send()
     time.sleep(0.020)

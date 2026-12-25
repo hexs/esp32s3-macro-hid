@@ -2,9 +2,13 @@
 ESP32-S3 Binary Fast-Path HID SDK (921600 bps, Zero-ACK Fire-and-Forget)
 Frame Format: [0xAA][0x55][LEN][PAYLOAD...][XOR_CHK]  where XOR_CHK = LEN ^ payload[0] ^ ...
 """
+import ctypes
 from datetime import datetime
 import json
+import math
+import os
 import queue
+import random
 import re
 import struct
 import threading
@@ -54,6 +58,93 @@ def resolve_code(key) -> int:
     if s.startswith("0X"):
         return int(s, 16) & 0xFF
     return int(s, 16) & 0xFF
+
+
+def _sleep_until(deadline: float) -> None:
+    # High-resolution deadline sleeper avoiding Windows 15.6ms timer overshoot
+    while True:
+        rem = deadline - time.perf_counter()
+        if rem <= 0.0:
+            break
+        if rem > 0.004:
+            time.sleep(rem * 0.5)
+        elif rem > 0.001:
+            time.sleep(0.0005)
+
+
+def generate_human_trajectory(
+    dx: int,
+    dy: int,
+    duration: float = None,
+    step_sec: float = 0.008,
+    arc_scale: float = 0.12,
+    jitter: float = 0.8,
+    overshoot: bool = True,
+) -> list:
+    # Generate realistic human mouse delta steps [(step_dx, step_dy, dt_sec), ...]
+    # guaranteed to sum 100% exactly to (int(dx), int(dy)).
+    tx = int(round(dx))
+    ty = int(round(dy))
+    dist = math.hypot(tx, ty)
+    if dist == 0.0:
+        return []
+    if dist <= 2.5:
+        return [(tx, ty, max(0.004, float(step_sec)))]
+
+    if duration is None:
+        base_dur = 0.055 + 0.068 * math.log2(dist / 12.0 + 1.0)
+        duration = base_dur * random.uniform(0.88, 1.15)
+    duration = max(step_sec * 2.0, float(duration))
+    n_steps = max(2, int(round(duration / step_sec)))
+
+    nx = -ty / dist
+    ny = tx / dist
+
+    arc_sign = random.choice((-1.0, 1.0))
+    arc_amp = min(85.0, dist * float(arc_scale) * random.uniform(0.35, 1.15)) * arc_sign
+    s_curve = random.uniform(0.25, 0.95) * random.choice((1.0, 1.0, -0.35))
+
+    over_x = over_y = 0.0
+    if overshoot and dist >= 80.0 and random.random() < 0.28:
+        ov_mag = min(14.0, max(2.0, dist * random.uniform(0.015, 0.04)))
+        ov_ang = math.atan2(ty, tx) + random.uniform(-0.35, 0.35)
+        over_x = math.cos(ov_ang) * ov_mag
+        over_y = math.sin(ov_ang) * ov_mag
+
+    skew = random.uniform(0.80, 0.96)
+    wx = wy = 0.0
+    sent_x = sent_y = 0
+    steps = []
+
+    for i in range(1, n_steps + 1):
+        u = i / n_steps
+        if i == n_steps:
+            ix = tx - sent_x
+            iy = ty - sent_y
+        else:
+            ut = u ** skew
+            s = ut * ut * ut * (10.0 + ut * (-15.0 + 6.0 * ut))
+            lat = 4.0 * s * (1.0 - s) * arc_amp * ((1.0 - s) + s_curve * s)
+
+            env = math.sin(math.pi * u)
+            wx = 0.65 * wx + random.gauss(0.0, float(jitter))
+            wy = 0.65 * wy + random.gauss(0.0, float(jitter))
+
+            ov_env = 0.0
+            if over_x != 0.0 or over_y != 0.0:
+                ov_env = math.exp(-((u - 0.88) / 0.07) ** 2) * env
+
+            want_x = s * tx + nx * lat + wx * env + over_x * ov_env
+            want_y = s * ty + ny * lat + wy * env + over_y * ov_env
+            ix = int(round(want_x)) - sent_x
+            iy = int(round(want_y)) - sent_y
+
+        sent_x += ix
+        sent_y += iy
+        dt = (duration / n_steps) * random.uniform(0.85, 1.15)
+        steps.append((ix, iy, dt))
+
+    return steps
 
 
 def build_frame(payload: bytes) -> bytes:
@@ -354,3 +445,112 @@ class FastHIDClient:
 
     def set_dpi_scale(self, pct: int):
         self.batch().set_dpi_scale(pct).send()
+
+    @staticmethod
+    def get_cursor_pos() -> tuple:
+        # Return current Windows screen cursor (x, y) via ctypes
+        if os.name != "nt":
+            raise NotImplementedError("get_cursor_pos() requires Windows OS")
+
+        class _POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        pt = _POINT()
+        if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            raise OSError("GetCursorPos failed")
+        return (int(pt.x), int(pt.y))
+
+    def move_human(
+        self,
+        dx: int,
+        dy: int,
+        duration: float = None,
+        step_sec: float = 0.008,
+        arc_scale: float = 0.12,
+        jitter: float = 0.8,
+        overshoot: bool = True,
+    ) -> float:
+        # Move mouse relatively by (dx, dy) along a natural human curve
+        steps = generate_human_trajectory(
+            dx=dx,
+            dy=dy,
+            duration=duration,
+            step_sec=step_sec,
+            arc_scale=arc_scale,
+            jitter=jitter,
+            overshoot=overshoot,
+        )
+        if not steps:
+            return 0.0
+        t0 = time.perf_counter()
+        deadline = t0
+        for sx, sy, dt in steps:
+            if sx != 0 or sy != 0:
+                self.move(sx, sy)
+            deadline += dt
+            _sleep_until(deadline)
+        return time.perf_counter() - t0
+
+    def move_human_to(
+        self,
+        target_x: int,
+        target_y: int,
+        duration: float = None,
+        tolerance_px: int = 2,
+        max_corrections: int = 3,
+        arc_scale: float = 0.12,
+        jitter: float = 0.8,
+    ) -> tuple:
+        # Closed-loop human move to absolute Windows screen coordinates (target_x, target_y)
+        tx, ty = int(target_x), int(target_y)
+        for attempt in range(max(1, int(max_corrections) + 1)):
+            cx, cy = self.get_cursor_pos()
+            rem_x, rem_y = tx - cx, ty - cy
+            if math.hypot(rem_x, rem_y) <= tolerance_px:
+                break
+            is_first = attempt == 0
+            self.move_human(
+                rem_x,
+                rem_y,
+                duration=duration if is_first else None,
+                arc_scale=arc_scale if is_first else 0.04,
+                jitter=jitter if is_first else 0.3,
+                overshoot=is_first,
+            )
+            time.sleep(0.016)
+        return self.get_cursor_pos()
+
+    def click_human(
+        self,
+        key: str = "M_LEFT",
+        hold_range: tuple = (0.045, 0.095),
+        pre_delay: tuple = (0.015, 0.045),
+    ):
+        # Human-like click with natural reaction pre-delay and randomized finger hold time
+        if pre_delay and pre_delay[1] > 0:
+            time.sleep(random.uniform(pre_delay[0], pre_delay[1]))
+        self.click(key=key, hold_sec=random.uniform(hold_range[0], hold_range[1]))
+
+    def random_roam(
+        self,
+        radius_px: int = 180,
+        moves: int = 3,
+        pause_range: tuple = (0.08, 0.35),
+        return_origin: bool = False,
+    ):
+        # Perform `moves` natural random human mouse wanders within `radius_px`
+        net_x = net_y = 0
+        count = max(1, int(moves))
+        for i in range(count):
+            if return_origin and i == count - 1 and count > 1:
+                dx, dy = -net_x, -net_y
+            else:
+                ang = random.uniform(0.0, 2.0 * math.pi)
+                mag = random.uniform(radius_px * 0.25, float(radius_px))
+                dx = int(round(math.cos(ang) * mag))
+                dy = int(round(math.sin(ang) * mag))
+            net_x += dx
+            net_y += dy
+            self.move_human(dx, dy)
+            if pause_range and pause_range[1] > 0:
+                time.sleep(random.uniform(pause_range[0], pause_range[1]))
